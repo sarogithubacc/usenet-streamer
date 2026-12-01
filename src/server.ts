@@ -15,7 +15,8 @@ import { StatsAccumulator } from './usenet/stats/accumulator.js';
 import { FileStream } from './usenet/pool/file-stream.js';
 import { parseNzb } from './usenet/nzb/parse.js';
 import { HoleAccumulator, classifyHoles, type HoleHooks } from './usenet/holes.js';
-import { extractMainVideo, isArchiveNzb, type ExtractedVideo } from './archive.js';
+import { openArchiveNzbVideo, isArchiveNzb, pickVideoFile } from './usenet/pool/archive-adapter.js';
+import type { SeekableStream } from './usenet/pool/file-stream.js';
 import type { Nzb, NzbFile } from './usenet/nzb/model.js';
 
 const logger = createLogger('server');
@@ -51,7 +52,7 @@ const MIME: Record<string, string> = {
   avi: 'video/x-msvideo', ts: 'video/mp2t', webm: 'video/webm',
 };
 
-interface Session { nzb: Nzb; file: NzbFile; stream: FileStream | null; filename: string; size: number; last: number; extracted?: ExtractedVideo }
+interface Session { nzb: Nzb; file: NzbFile; stream: SeekableStream; filename: string; size: number; last: number }
 const sessions = new Map<string, Session>();
 
 class HttpError extends Error {
@@ -88,16 +89,13 @@ async function addNzb(nzbUrl: string): Promise<Session> {
   const pending = pendingExtractions.get(nzb.hash);
   if (pending) return pending;
 
-  const videos = nzb.files
-    .filter((f) => f.filename && VIDEO_RE.test(f.filename))
-    .sort((a, b) => b.encodedSize - a.encodedSize);
-  const file = videos[0];
+  const file = pickVideoFile(nzb);
   if (!file) {
     if (isArchiveNzb(nzb)) {
       const p = (async () => {
-        const extracted = await extractMainVideo(nzb, getPool(), cacheDir);
+        const opened = await openArchiveNzbVideo(nzb, getPool(), options);
         const f = nzb.files[0];
-        const s: Session = { nzb, file: f, stream: null, filename: extracted.filename, size: extracted.size, last: Date.now(), extracted };
+        const s: Session = { nzb, file: f, stream: opened.stream, filename: opened.filename, size: opened.stream.size(), last: Date.now() };
         sessions.set(nzb.hash, s);
         logger.info({ hash: nzb.hash, file: s.filename, size: s.size }, 'archive session opened');
         return s;
@@ -163,14 +161,6 @@ function serve(req: http.IncomingMessage, res: http.ServerResponse, s: Session) 
   res.writeHead(status, headers);
   if (req.method === 'HEAD') return res.end();
 
-  if (s.extracted) {
-    const rs = fs.createReadStream(s.extracted.path, { start, end: end - 1 });
-    rs.on('error', (err) => { logger.warn({ err }, 'extracted read error'); res.destroy(); });
-    rs.pipe(res);
-    s.last = Date.now();
-    return;
-  }
-  if (!s.stream) { res.destroy(); return; }
   const ac = new AbortController();
   res.on('close', () => ac.abort());
   const rs = s.stream.createReadStream({ start, end }, ac.signal);
