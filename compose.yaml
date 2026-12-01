@@ -5,5 +5,13 @@ services:
     env_file: [{ path: .env, required: false }]
     volumes: ["data:/data"]
     restart: unless-stopped
+    networks:
+      default:
+      pangolin:
+        aliases: ["mystreamer"]
+networks:
+  pangolin:
+    external: true
+    name: pangolin_frontend
 volumes:
   data:
