@@ -12,7 +12,7 @@
   --bg:#0b0f17; --surface:#141b29; --surface-2:#1a2333;
   --line:#243049; --line-2:#32405c;
   --text:#e8edf7; --muted:#94a1bd;
-  --accent:#7c9cff; --bad:#ff8d8d;
+  --accent:#7c9cff; --ok:#5ee0a0; --bad:#ff8d8d;
   --radius:16px; --shadow:0 12px 34px rgba(0,0,0,.38);
   --font:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Inter,Arial,sans-serif;
 }
@@ -99,7 +99,7 @@ ul.list{list-style:none; margin:12px 0; padding:0; display:grid; gap:10px}
 ul.list:empty{display:none; margin:0}
 .list li{
   display:grid; grid-template-columns:1fr auto;
-  grid-template-areas:"title size" "meta meta" "action action";
+  grid-template-areas:"title size" "meta meta" "action action" "status status";
   column-gap:12px; row-gap:8px; align-items:center;
   background:var(--surface); border:1px solid var(--line); border-radius:14px; padding:14px;
 }
@@ -111,6 +111,13 @@ ul.list:empty{display:none; margin:0}
 .list li>button{grid-area:action; width:100%}
 .list li .acts{grid-area:action; display:flex; gap:8px}
 .list li .acts button{flex:1}
+.list li .rowmsg{grid-area:status}
+.rowmsg,.formmsg{padding:8px 10px; border-radius:10px; border:1px solid var(--line);
+  background:var(--surface-2); font-size:.8rem; line-height:1.4; color:var(--muted); overflow-wrap:anywhere}
+.formmsg{margin-top:12px}
+.rowmsg:empty,.formmsg:empty{display:none}
+.rowmsg.ok,.formmsg.ok{color:var(--ok); border-color:rgba(94,224,160,.42); background:rgba(94,224,160,.09)}
+.rowmsg.err,.formmsg.err{color:var(--bad); border-color:rgba(255,141,141,.42); background:rgba(255,141,141,.09)}
 
 /* player */
 #player{display:none; margin:16px 0; background:var(--surface); border:1px solid var(--line);
@@ -360,7 +367,7 @@ $('t-watch').onclick = () => tab('watch'); $('t-setup').onclick = () => tab('set
 function srow(li, title, sub, actions) {
   const a = el('div', 'acts');
   for (const [label, fn, ghost] of actions) { const b = el('button', ghost ? 'ghost' : '', label); b.onclick = () => fn(b); a.append(b); }
-  li.append(el('div', 't', title), el('div', 'm', sub), a);
+  li.append(el('div', 't', title), el('div', 'm', sub), a, el('div', 'rowmsg'));
 }
 let CFG;
 async function loadCfg() { try { CFG = await api('/api/config'); draw(); } catch (e) { sm(e.message, true); } }
@@ -375,8 +382,17 @@ function draw() {
   $('maxSize').value = CFG.settings.maxSizeGB; $('maxRes').value = CFG.settings.maxResults;
 }
 async function test(kind, id, b) {
+  const li = b.closest('li');
+  const out = li && li.querySelector('.rowmsg');
+  const show = (m, cls) => {
+    if (!out) return sm(m, cls === 'err');
+    out.textContent = m;
+    out.className = 'rowmsg' + (cls ? ' ' + cls : '');
+  };
   b.disabled = true; b.textContent = 'Testing…'; sm('');
-  try { sm((await api('/api/test', { kind, id })).message); } catch (e) { sm(e.message, true); }
+  show('Checking…');
+  try { show((await api('/api/test', { kind, id })).message, 'ok'); }
+  catch (e) { show(e.message, 'err'); }
   b.disabled = false; b.textContent = 'Test';
 }
 async function del(kind, id, name) {
