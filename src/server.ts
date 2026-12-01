@@ -6,7 +6,7 @@ import tls from 'node:tls';
 import crypto from 'node:crypto';
 import { URL } from 'node:url';
 import { cfg, save, publicCfg, dataDir, type Prov, type Idx } from './config.js';
-import { searchAll, findStreams, testIndexer, resOf } from './indexers.js';
+import { searchAllDetailed, findStreams, testIndexer, resOf } from './indexers.js';
 import { createLogger } from './logging/logger.js';
 import { DEFAULT_ENGINE_OPTIONS, type ProviderConfig } from './usenet/types.js';
 import { MultiProviderPool } from './usenet/pool/multi-provider-pool.js';
@@ -14,12 +14,18 @@ import { SegmentCache } from './usenet/pool/segment-cache.js';
 import { StatsAccumulator } from './usenet/stats/accumulator.js';
 import { FileStream } from './usenet/pool/file-stream.js';
 import { parseNzb } from './usenet/nzb/parse.js';
+import { HoleAccumulator, classifyHoles, type HoleHooks } from './usenet/holes.js';
 import type { Nzb, NzbFile } from './usenet/nzb/model.js';
 
 const logger = createLogger('server');
 const env = process.env;
 
-const cacheGb = Number(env.CACHE_GB ?? 2);
+const num = (v: string | undefined, d: number) => {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : d;
+};
+const cacheGb = num(env.CACHE_GB, 2);
+const prefetch = Math.min(512, Math.max(1, Math.floor(num(env.PREFETCH, 32))));
 const cacheDir = env.CACHE_DIR ?? path.join(dataDir, 'cache');
 const cache = new SegmentCache({ arenaBytes: 64 * 1024 * 1024, diskBytes: cacheGb * 1024 ** 3,
   diskPath: cacheGb > 0 ? cacheDir : undefined, namespace: 'segments' });
@@ -32,7 +38,7 @@ function getPool(): MultiProviderPool {
   const providers: ProviderConfig[] = cfg.providers.map((p, i) => ({ ...p, priority: i, pipelineDepth: 1 }));
   options = { ...DEFAULT_ENGINE_OPTIONS,
     maxConcurrentDownloads: providers.reduce((n, p) => n + p.maxConnections, 0),
-    prefetchSegments: Number(env.PREFETCH ?? 32), segmentDiskCacheBytes: cacheGb * 1024 ** 3,
+    prefetchSegments: prefetch, segmentDiskCacheBytes: cacheGb * 1024 ** 3,
     segmentDiskCachePath: cacheGb > 0 ? cacheDir : undefined };
   return (pool = new MultiProviderPool(providers, options, cache, new StatsAccumulator()));
 }
@@ -48,7 +54,8 @@ interface Session { nzb: Nzb; file: NzbFile; stream: FileStream; filename: strin
 const sessions = new Map<string, Session>();
 
 async function addNzb(nzbUrl: string): Promise<Session> {
-  const res = await fetch(nzbUrl);
+  if (!/^https?:\/\//i.test(nzbUrl)) throw new Error('NZB link must start with http:// or https://');
+  const res = await fetch(nzbUrl, { signal: AbortSignal.timeout(30_000) });
   if (!res.ok) throw new Error(`NZB fetch failed: ${res.status}`);
   const nzb = await parseNzb(Buffer.from(await res.arrayBuffer()));
   const existing = sessions.get(nzb.hash);
@@ -62,11 +69,29 @@ async function addNzb(nzbUrl: string): Promise<Session> {
     const names = nzb.files.map((f) => f.filename ?? f.subject).slice(0, 5).join(', ');
     throw new Error(`No plain video file in NZB (RAR/obfuscated not supported yet). Files: ${names}`);
   }
+  // Survive isolated dead articles: zero-fill small confirmed holes instead of
+  // killing the whole stream, but fail once damage exceeds the policy caps.
+  const fileIndex = nzb.files.indexOf(file);
+  const holeMap = new HoleAccumulator();
+  const holes: HoleHooks = {
+    onHole: (info) => {
+      if (info.segmentIndex !== undefined) holeMap.add(info.nzbFileIndex, info.segmentIndex);
+      const verdict = classifyHoles(
+        holeMap.runsForFiles(new Set([info.nzbFileIndex])),
+        stream.size() || undefined,
+        1
+      );
+      return verdict === 'failed' ? 'fail' : 'pad';
+    },
+    knownHoles: (i) => holeMap.indicesForFile(i),
+  };
   const stream = new FileStream(
     getPool(),
     { segments: file.segments, filename: file.filename },
     nzb.hash,
-    options
+    options,
+    undefined,
+    { hooks: holes, fileIndex }
   );
   await stream.open();
   const s: Session = { nzb, file, stream, filename: file.filename!, last: Date.now() };
@@ -123,17 +148,29 @@ function testProvider(p: Prov): Promise<string> {
   return new Promise((ok, no) => {
     const sock = p.tls ? tls.connect({ host: p.host, port: p.port, servername: p.host }) : net.connect(p.port, p.host);
     const t = setTimeout(() => { sock.destroy(); no(new Error('Timed out connecting')); }, 12_000);
-    const done = (e?: Error, m = 'Connected and signed in') => { clearTimeout(t); sock.destroy(); e ? no(e) : ok(m); };
+    let settled = false;
+    const done = (e?: Error, m = 'Connected and signed in') => {
+      if (settled) return; settled = true; clearTimeout(t); sock.destroy(); e ? no(e) : ok(m);
+    };
     let step = 0, buf = '';
     sock.on('error', (e) => done(e));
     sock.on('data', (d) => {
-      buf += d; if (!buf.includes('\r\n')) return;
-      const code = Number(buf.slice(0, 3)); buf = '';
-      if (step === 0) { if (code !== 200 && code !== 201) return done(new Error('Unexpected greeting ' + code));
-        if (!p.username) return done(undefined, 'Connected (no login set)'); sock.write(`AUTHINFO USER ${p.username}\r\n`); step = 1; }
-      else if (step === 1) { if (code === 281) return done(); if (code !== 381) return done(new Error('Login rejected'));
-        sock.write(`AUTHINFO PASS ${p.password ?? ''}\r\n`); step = 2; }
-      else done(code === 281 ? undefined : new Error('Wrong username or password'));
+      buf += d;
+      // Handle whole response lines; never assume one TCP chunk == one line.
+      for (let i; (i = buf.indexOf('\r\n')) >= 0;) {
+        const line = buf.slice(0, i); buf = buf.slice(i + 2);
+        if (!line) continue;
+        const code = Number(line.slice(0, 3));
+        if (step === 0) {
+          if (code !== 200 && code !== 201) return done(new Error('Unexpected greeting ' + code));
+          if (!p.username) return done(undefined, 'Connected (no login set)');
+          sock.write(`AUTHINFO USER ${p.username}\r\n`); step = 1;
+        } else if (step === 1) {
+          if (code === 281) return done();
+          if (code !== 381) return done(new Error('Login rejected (' + code + ')'));
+          sock.write(`AUTHINFO PASS ${p.password ?? ''}\r\n`); step = 2;
+        } else return done(code === 281 ? undefined : new Error('Wrong username or password (' + code + ')'));
+      }
     });
   });
 }
@@ -216,7 +253,9 @@ const server = http.createServer(async (req, res) => {
     // ---- Watch UI API ----
     if (p === '/api/search') {
       if (!cfg.indexers.length) return json(res, 501, { error: 'Add an indexer in Setup first, or use the NZB link tab.' });
-      return json(res, 200, await searchAll(cfg.indexers, { t: 'search', q: url.searchParams.get('q') ?? '' }));
+      const { hits, errors } = await searchAllDetailed(cfg.indexers, { t: 'search', q: url.searchParams.get('q') ?? '' });
+      if (!hits.length && errors.length) return json(res, 502, { error: errors.join('; ') });
+      return json(res, 200, hits);
     }
     if (p === '/api/sessions') return json(res, 200, [...sessions.values()].sort((a, b) => b.last - a.last).map(info));
     if (p === '/api/add') return json(res, 200, info(await addNzb(url.searchParams.get('nzb') ?? '')));
@@ -242,6 +281,19 @@ const server = http.createServer(async (req, res) => {
 });
 
 setInterval(() => { for (const [k, s] of sessions) if (Date.now() - s.last > 60 * 60_000) sessions.delete(k); }, 5 * 60_000).unref();
+
+let stopping = false;
+for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(sig, () => {
+    if (stopping) return;
+    stopping = true;
+    logger.info({ sig }, 'shutting down');
+    pool?.close();
+    void cache.close().catch(() => {});
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5_000).unref();
+  });
+}
 
 const port = Number(env.PORT ?? 8787);
 server.listen(port, () => {

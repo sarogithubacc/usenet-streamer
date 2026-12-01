@@ -139,9 +139,9 @@ const age = (d) => d < 1 ? 'today' : d < 60 ? d+' d old' : d < 730 ? Math.round(
 async function api(path, body) {
   const r = await fetch(withKey(path), body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : undefined);
   if (r.status === 401) { const k = prompt('Access key'); if (k) { KEY = k; try { localStorage.setItem('key', k); } catch {} return api(path, body); } throw new Error('Access key required'); }
-  const body = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(body.error || ('Request failed (' + r.status + ')'));
-  return body;
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || ('Request failed (' + r.status + ')'));
+  return data;
 }
 
 function mode(m) {

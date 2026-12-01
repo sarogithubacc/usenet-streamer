@@ -21,11 +21,21 @@ async function nab(ix: Idx, params: Record<string, string>): Promise<Hit[]> {
   }).filter((h) => h.nzb);
 }
 
-export async function searchAll(indexers: Idx[], params: Record<string, string>): Promise<Hit[]> {
+export interface SearchResult { hits: Hit[]; errors: string[] }
+
+/** Like {@link searchAll}, but also reports why individual indexers failed. */
+export async function searchAllDetailed(indexers: Idx[], params: Record<string, string>): Promise<SearchResult> {
   const res = await Promise.allSettled(indexers.map((ix) => nab(ix, params)));
+  const errors = res.flatMap((r) =>
+    r.status === 'rejected' ? [String((r.reason as Error)?.message ?? r.reason)] : []);
   const seen = new Set<string>();
-  return res.flatMap((r) => (r.status === 'fulfilled' ? r.value : []))
+  const hits = res.flatMap((r) => (r.status === 'fulfilled' ? r.value : []))
     .filter((h) => { const k = h.title + h.size; return seen.has(k) ? false : (seen.add(k), true); });
+  return { hits, errors };
+}
+
+export async function searchAll(indexers: Idx[], params: Record<string, string>): Promise<Hit[]> {
+  return (await searchAllDetailed(indexers, params)).hits;
 }
 export async function testIndexer(ix: Idx): Promise<string> {
   const u = new URL(ix.url.replace(/\/+$/, '').replace(/\/api$/, '') + '/api');

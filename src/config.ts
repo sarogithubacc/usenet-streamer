@@ -28,6 +28,14 @@ export function save() {
   fs.mkdirSync(dataDir, { recursive: true });
   fs.writeFileSync(file, JSON.stringify(cfg, null, 2), { mode: 0o600 });
 }
+// Persist the generated access key on first boot. Otherwise every restart
+// invents a new key and every bookmarked addon/stream URL breaks.
+try {
+  const onDisk = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (!onDisk || typeof onDisk.key !== 'string' || !onDisk.key) save();
+} catch {
+  try { save(); } catch {}
+}
 /** Config for the UI: secrets replaced by a flag. */
 export const publicCfg = () => ({
   providers: cfg.providers.map(({ password, ...p }) => ({ ...p, hasPassword: !!password })),
