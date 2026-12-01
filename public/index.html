@@ -136,9 +136,27 @@ const say = (t, err) => { $('msg').textContent = t || ''; $('msg').className = '
 const size = (b) => b >= 2**30 ? (b/2**30).toFixed(2)+' GB' : (b/2**20).toFixed(0)+' MB';
 const age = (d) => d < 1 ? 'today' : d < 60 ? d+' d old' : d < 730 ? Math.round(d/30)+' mo old' : Math.round(d/365)+' y old';
 
+let keyWait;
+function ensureKey() {
+  if (KEY) return Promise.resolve();
+  if (!keyWait) keyWait = new Promise((res, rej) => {
+    const k = prompt('Access key (shown in the container logs / Setup page)');
+    if (k) { KEY = k; try { localStorage.setItem('key', k); } catch {} res(); }
+    else rej(new Error('Access key required'));
+  }).finally(() => { keyWait = null; });
+  return keyWait;
+}
 async function api(path, body) {
-  const r = await fetch(withKey(path), body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : undefined);
-  if (r.status === 401) { const k = prompt('Access key'); if (k) { KEY = k; try { localStorage.setItem('key', k); } catch {} return api(path, body); } throw new Error('Access key required'); }
+  const opts = body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : undefined;
+  const attempt = async () => { const key = KEY; return { key, r: await fetch(withKey(path), opts) }; };
+  let { key, r } = await attempt();
+  if (r.status === 401) {
+    // Only discard the key this request actually used (avoids two concurrent
+    // 401s clobbering a freshly entered key).
+    if (KEY === key) { KEY = null; try { localStorage.removeItem('key'); } catch {} }
+    await ensureKey();
+    ({ r } = await attempt());
+  }
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(data.error || ('Request failed (' + r.status + ')'));
   return data;
