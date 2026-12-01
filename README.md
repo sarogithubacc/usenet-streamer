@@ -1,4 +1,4 @@
-# mystreamer
+# Under development 
 
 Usenet streamer with a web UI and a Stremio addon: NZB -> NNTP (pipelined, multi-connection) -> yEnc -> HTTP Range.
 Core extracted from AIOStreams' built-in engine (see NOTICE).
