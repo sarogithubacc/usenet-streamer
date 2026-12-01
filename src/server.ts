@@ -53,11 +53,33 @@ const MIME: Record<string, string> = {
 interface Session { nzb: Nzb; file: NzbFile; stream: FileStream; filename: string; last: number }
 const sessions = new Map<string, Session>();
 
+class HttpError extends Error {
+  constructor(message: string, public status: number) { super(message); }
+}
+
+async function fetchNzb(nzbUrl: string): Promise<Buffer> {
+  let lastStatus = 0;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const res = await fetch(nzbUrl, {
+      signal: AbortSignal.timeout(30_000),
+      headers: { 'User-Agent': 'usenet-streamer/0.1', 'Accept': 'application/x-nzb, application/xml, text/xml, */*' },
+    });
+    if (res.ok) return Buffer.from(await res.arrayBuffer());
+    lastStatus = res.status;
+    if ((res.status === 429 || res.status >= 500) && attempt < 2) {
+      const retryAfter = Number(res.headers.get('retry-after'));
+      const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter, 10) * 1000 : 750 * (attempt + 1);
+      await new Promise((r) => setTimeout(r, waitMs));
+      continue;
+    }
+    throw new HttpError(`NZB fetch failed: ${res.status}`, res.status === 429 ? 503 : 502);
+  }
+  throw new HttpError(`NZB fetch failed: ${lastStatus}`, 503);
+}
+
 async function addNzb(nzbUrl: string): Promise<Session> {
-  if (!/^https?:\/\//i.test(nzbUrl)) throw new Error('NZB link must start with http:// or https://');
-  const res = await fetch(nzbUrl, { signal: AbortSignal.timeout(30_000) });
-  if (!res.ok) throw new Error(`NZB fetch failed: ${res.status}`);
-  const nzb = await parseNzb(Buffer.from(await res.arrayBuffer()));
+  if (!/^https?:\/\//i.test(nzbUrl)) throw new HttpError('NZB link must start with http:// or https://', 400);
+  const nzb = await parseNzb(await fetchNzb(nzbUrl));
   const existing = sessions.get(nzb.hash);
   if (existing) { existing.last = Date.now(); return existing; }
 
@@ -67,7 +89,7 @@ async function addNzb(nzbUrl: string): Promise<Session> {
   const file = videos[0];
   if (!file) {
     const names = nzb.files.map((f) => f.filename ?? f.subject).slice(0, 5).join(', ');
-    throw new Error(`No plain video file in NZB (RAR/obfuscated not supported yet). Files: ${names}`);
+    throw new HttpError(`No plain video file in NZB (RAR/obfuscated not supported yet). Files: ${names}`, 422);
   }
   // Survive isolated dead articles: zero-fill small confirmed holes instead of
   // killing the whole stream, but fail once damage exceeds the policy caps.
@@ -275,8 +297,9 @@ const server = http.createServer(async (req, res) => {
     }
     res.writeHead(404).end('not found');
   } catch (err) {
-    logger.warn({ err }, 'request failed');
-    if (!res.headersSent) return void json(res, 502, { error: (err as Error).message });
+    const status = err instanceof HttpError ? err.status : 502;
+    logger.warn({ err, status }, 'request failed');
+    if (!res.headersSent) return void json(res, status, { error: (err as Error).message });
     res.end();
   }
 });
