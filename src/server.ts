@@ -194,8 +194,8 @@ const server = http.createServer(async (req, res) => {
 
     // ---- Stremio addon ----
     if (p === '/manifest.json')
-      return json(res, 200, { id: 'community.mystreamer', version: '0.1.0', name: 'mystreamer',
-        description: 'Usenet streaming from your own provider', resources: ['stream'], types: ['movie', 'series'],
+      return json(res, 200, { id: 'community.mystreamer', version: '0.1.0', name: 'Usenet Streaming',
+        description: 'Stream Usenet releases from your own providers', resources: ['stream'], types: ['movie', 'series'],
         idPrefixes: ['tt'], catalogs: [], behaviorHints: { configurable: false } });
     const sm = /^\/stream\/(movie|series)\/([^/]+)\.json$/.exec(p);
     if (sm) {
@@ -208,7 +208,7 @@ const server = http.createServer(async (req, res) => {
       const base = origin(req);
       return json(res, 200, { streams: hits.map((h) => {
         const r = resOf(h.title);
-        return { name: `mystreamer${r ? '\n' + r + 'p' : ''}`,
+        return { name: `Usenet Streaming${r ? '\n' + r + 'p' : ''}`,
           title: `${h.title}\n${(h.size / 2 ** 30).toFixed(2)} GB  ${h.indexer}`,
           url: `${base}/${KEY}/play?n=${Buffer.from(h.nzb).toString('base64url')}`,
           behaviorHints: { notWebReady: true, bingeGroup: `mystreamer-${r}` } };

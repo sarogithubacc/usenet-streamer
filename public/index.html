@@ -3,128 +3,249 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0f1420">
-<title>mystreamer</title>
+<meta name="theme-color" content="#0b0f17">
+<meta name="color-scheme" content="dark">
+<meta name="description" content="Stream Usenet releases from your own providers.">
+<title>Usenet Streaming</title>
 <style>
-:root{--bg:#0f1420;--surface:#171e2e;--line:#26304a;--text:#e6eaf5;--muted:#8b96b5;--accent:#8aa2ff;--ok:#6ee7a8;--bad:#ff8a8a;
---font:"Avenir Next","Segoe UI",system-ui,sans-serif}
+:root{
+  --bg:#0b0f17; --surface:#141b29; --surface-2:#1a2333;
+  --line:#243049; --line-2:#32405c;
+  --text:#e8edf7; --muted:#94a1bd;
+  --accent:#7c9cff; --bad:#ff8d8d;
+  --radius:16px; --shadow:0 12px 34px rgba(0,0,0,.38);
+  --font:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Inter,Arial,sans-serif;
+}
 *{box-sizing:border-box}
-html{background:var(--bg);color:var(--text);font:16px/1.45 var(--font);-webkit-text-size-adjust:100%}
-body{margin:0 auto;max-width:760px;padding:max(20px,env(safe-area-inset-top)) 16px max(32px,env(safe-area-inset-bottom))}
-h1{font-size:1.9rem;letter-spacing:-.03em;margin:8px 0 18px;font-weight:700}
-h1 small{display:block;font-size:.9rem;font-weight:400;letter-spacing:0;color:var(--muted);margin-top:2px}
-h2{font-size:1rem;margin:28px 0 8px;font-weight:600}
-form{display:flex;gap:8px}
-input{flex:1;min-width:0;background:var(--surface);border:1px solid var(--line);border-radius:12px;color:var(--text);font:inherit;padding:14px 14px}
-input:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-button{font:inherit;border:0;border-radius:12px;padding:0 18px;background:var(--accent);color:#0b1020;font-weight:600;cursor:pointer;min-height:44px}
-button.ghost{background:transparent;color:var(--text);border:1px solid var(--line)}
-button:disabled{opacity:.5}
-.modes{display:flex;gap:6px;margin-bottom:10px}
-.modes button{background:transparent;color:var(--muted);border:1px solid var(--line);padding:0 14px;min-height:36px;border-radius:999px;font-weight:500}
-.modes button[aria-pressed=true]{background:var(--surface);color:var(--text);border-color:var(--accent)}
-.msg{margin:12px 0;color:var(--muted)}
+html{
+  color-scheme:dark;
+  background:
+    radial-gradient(1100px 540px at 50% -12%, #1b2742 0%, transparent 62%) no-repeat,
+    var(--bg);
+  color:var(--text);
+  font:16px/1.45 var(--font);
+  -webkit-text-size-adjust:100%;
+  -webkit-tap-highlight-color:transparent;
+}
+body{
+  margin:0 auto; max-width:720px; min-height:100dvh;
+  padding:18px 16px calc(36px + env(safe-area-inset-bottom));
+}
+h1{font-size:clamp(1.55rem,7vw,2.05rem); line-height:1.08; letter-spacing:-.035em; margin:0; font-weight:750}
+h1 small{display:block; font-size:.86rem; font-weight:400; letter-spacing:0; color:var(--muted); margin-top:6px; line-height:1.35}
+h2{font-size:.74rem; text-transform:uppercase; letter-spacing:.09em; color:var(--muted); margin:28px 2px 10px; font-weight:700}
+a{color:var(--accent); text-underline-offset:2px}
+
+/* header + tabs */
+.top{display:flex; flex-direction:column; gap:16px; padding:4px 0 6px}
+.tabs{display:grid; grid-template-columns:1fr 1fr; gap:5px; padding:5px;
+  background:var(--surface); border:1px solid var(--line); border-radius:999px}
+.tabs button{background:transparent; color:var(--muted); border-radius:999px; min-height:42px; font-weight:650; font-size:.92rem}
+.tabs button[aria-pressed=true]{background:var(--accent); color:#0b1020; box-shadow:0 3px 16px rgba(124,156,255,.32)}
+.tabs button:active{transform:translateY(1px)}
+
+/* cards */
+.card{background:var(--surface); border:1px solid var(--line); border-radius:var(--radius);
+  padding:14px; box-shadow:var(--shadow)}
+details.card{padding:0; overflow:hidden}
+details.card>summary{list-style:none; cursor:pointer; min-height:52px; padding:14px 16px;
+  display:flex; align-items:center; justify-content:space-between; gap:12px; font-weight:650}
+details.card>summary::-webkit-details-marker{display:none}
+details.card>summary::after{content:"+"; color:var(--muted); font-size:1.25rem; line-height:1; font-weight:400}
+details.card[open]>summary::after{content:"\2013"}
+details.card>form{padding:0 16px 16px}
+details.card[open]>summary{border-bottom:1px solid var(--line)}
+
+/* controls */
+button{
+  font:inherit; font-weight:650; border:0; border-radius:12px; min-height:46px;
+  padding:0 18px; background:var(--accent); color:#0b1020; cursor:pointer;
+  min-width:0; transition:filter .15s ease, transform .05s ease;
+}
+button:hover{filter:brightness(1.06)}
+button:active{transform:translateY(1px)}
+button:disabled{opacity:.55; cursor:default; transform:none}
+button.ghost{background:var(--surface-2); color:var(--text); border:1px solid var(--line-2)}
+input{
+  width:100%; min-height:48px; padding:12px 14px; border-radius:12px;
+  background:#0d1320; border:1px solid var(--line-2); color:var(--text);
+  font:inherit; min-width:0;
+}
+input::placeholder{color:#6b7895}
+input:focus-visible,button:focus-visible{outline:none; border-color:var(--accent); box-shadow:0 0 0 3px rgba(124,156,255,.2)}
+input[readonly]{color:var(--muted); text-overflow:ellipsis}
+input[type=checkbox]{width:20px; height:20px; min-height:0; flex:none; padding:0; accent-color:var(--accent)}
+label{display:flex; flex-direction:column; gap:6px; font-size:.78rem; font-weight:600; letter-spacing:.02em; color:var(--muted)}
+label.chk{flex-direction:row; align-items:flex-start; gap:10px; color:var(--text); font-size:.88rem; font-weight:500; letter-spacing:0; line-height:1.35}
+label.chk input{margin-top:1px}
+
+/* search / nzb bar */
+.modes{display:grid; grid-template-columns:1fr 1fr; gap:4px; padding:4px; margin-bottom:10px;
+  background:var(--surface-2); border:1px solid var(--line); border-radius:12px}
+.modes button{background:transparent; color:var(--muted); min-height:38px; border-radius:9px;
+  font-size:.85rem; font-weight:650}
+.modes button[aria-pressed=true]{background:var(--surface); color:var(--text); box-shadow:0 2px 10px rgba(0,0,0,.25)}
+.searchbar{display:grid; grid-template-columns:1fr auto; gap:8px}
+
+/* messages */
+.msg{margin:12px 0; color:var(--muted); font-size:.86rem; line-height:1.4}
 .msg.err{color:var(--bad)}
-ul{list-style:none;margin:0;padding:0;border-top:1px solid var(--line)}
-li{display:grid;grid-template-columns:1fr auto;gap:2px 14px;padding:12px 2px;border-bottom:1px solid var(--line);align-items:center}
-li .t{grid-column:1;word-break:break-word;font-size:.95rem}
-li .m{grid-column:1;color:var(--muted);font-size:.82rem;display:flex;gap:14px}
-li .s{grid-column:2;grid-row:1;text-align:right;font-variant-numeric:tabular-nums;font-weight:600}
-li button{grid-column:2;grid-row:2;min-height:36px;padding:0 14px}
-#player{display:none;margin:18px 0;background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:12px}
+.msg:empty{display:none}
+p.msg{margin:10px 2px}
+.card p.msg{margin:10px 2px 0}
+
+/* result / setup lists */
+ul.list{list-style:none; margin:12px 0; padding:0; display:grid; gap:10px}
+ul.list:empty{display:none; margin:0}
+.list li{
+  display:grid; grid-template-columns:1fr auto;
+  grid-template-areas:"title size" "meta meta" "action action";
+  column-gap:12px; row-gap:8px; align-items:center;
+  background:var(--surface); border:1px solid var(--line); border-radius:14px; padding:14px;
+}
+.list li .t{grid-area:title; font-weight:650; font-size:.95rem; line-height:1.3; overflow-wrap:anywhere}
+.list li .m{grid-area:meta; display:flex; flex-wrap:wrap; gap:6px; color:var(--muted); font-size:.76rem; min-width:0; overflow-wrap:anywhere}
+.list li .m span{background:var(--surface-2); border:1px solid var(--line); border-radius:999px;
+  padding:3px 9px; white-space:nowrap; overflow-wrap:anywhere}
+.list li .s{grid-area:size; color:var(--muted); font-size:.8rem; font-variant-numeric:tabular-nums; white-space:nowrap}
+.list li>button{grid-area:action; width:100%}
+.list li .acts{grid-area:action; display:flex; gap:8px}
+.list li .acts button{flex:1}
+
+/* player */
+#player{display:none; margin:16px 0; background:var(--surface); border:1px solid var(--line);
+  border-radius:var(--radius); padding:12px; box-shadow:var(--shadow); scroll-margin-top:12px}
 #player.on{display:block}
-video{width:100%;max-height:60vh;background:#000;border-radius:10px}
-#player .name{margin:10px 2px 8px;word-break:break-word;font-weight:600}
-#player .row{display:flex;gap:8px;flex-wrap:wrap}
-#player .note{margin:10px 2px 0;font-size:.82rem;color:var(--muted)}
-.tabs{margin:0 0 18px}.tabs button{min-height:40px;padding:0 20px}
-.fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:10px 0}
-label{display:flex;flex-direction:column;gap:4px;font-size:.82rem;color:var(--muted)}
-label.chk{flex-direction:row;align-items:center;gap:8px;color:var(--text);font-size:.9rem}
-input[type=checkbox]{flex:none;width:18px;height:18px;padding:0;accent-color:var(--accent)}
-.addon{display:flex;gap:8px}.addon input{font-size:.85rem}
-a{color:var(--accent)}
-li .acts{grid-column:2;grid-row:1 / span 2;display:flex;gap:6px}
-li .acts button{grid-row:auto;min-height:36px;padding:0 12px}
-form.stack{display:block}
-.hide{display:none}
+video{display:block; width:100%; aspect-ratio:16/9; background:#000; border-radius:12px}
+#player .name{margin:11px 2px 9px; font-weight:650; overflow-wrap:anywhere; line-height:1.3}
+#player .row{display:grid; grid-template-columns:1fr 1fr; gap:8px}
+#player .note{margin:10px 2px 0; font-size:.76rem; color:var(--muted); line-height:1.4}
+
+/* setup layout */
+.addon{display:grid; grid-template-columns:1fr auto; gap:8px}
+.fields{display:grid; grid-template-columns:1fr; gap:10px; margin:12px 0}
+form.stack>p{margin:14px 0 0}
+form.stack>p button{width:100%}
+
+/* wider phones / tablets */
+@media (min-width:560px){
+  .fields{grid-template-columns:1fr 1fr}
+  form.stack>p button{width:auto; padding:0 26px}
+  .list li>button{width:auto; justify-self:end; padding:0 24px}
+  .list li .acts{justify-content:flex-end}
+  .list li .acts button{flex:0 0 auto; padding:0 18px}
+}
+@media (max-width:400px){
+  body{padding-left:12px; padding-right:12px}
+  .searchbar,.addon{grid-template-columns:1fr}
+  .list li{padding:12px}
+  .tabs button{min-height:40px}
+}
+.hide{display:none!important}
 </style>
 </head>
 <body>
-<h1>mystreamer<small>Usenet to video, straight from your provider</small></h1>
-<nav class="modes tabs" role="group" aria-label="Section"><button id="t-watch" aria-pressed="true">Watch</button><button id="t-setup" aria-pressed="false">Setup</button></nav>
+<header class="top">
+  <div>
+    <h1>Usenet Streaming<small>Your Usenet provider, straight to your player</small></h1>
+  </div>
+  <nav class="tabs" role="group" aria-label="Section">
+    <button id="t-watch" aria-pressed="true">Watch</button>
+    <button id="t-setup" aria-pressed="false">Setup</button>
+  </nav>
+</header>
+
 <main id="watch">
+  <section class="card" aria-label="Find something to watch">
+    <div class="modes" role="group" aria-label="Source">
+      <button id="m-search" aria-pressed="true">Search</button>
+      <button id="m-nzb" aria-pressed="false">NZB link</button>
+    </div>
+    <form id="f-search" class="searchbar">
+      <input id="q" type="search" placeholder="Show or movie, e.g. Frieren S01E05 1080p" autocomplete="off" enterkeyhint="search" required>
+      <button>Search</button>
+    </form>
+    <form id="f-nzb" class="searchbar hide">
+      <input id="nzb" type="url" placeholder="https://…/release.nzb" autocomplete="off" enterkeyhint="go" required>
+      <button>Play</button>
+    </form>
+  </section>
 
-<div class="modes" role="group" aria-label="Source">
-  <button id="m-search" aria-pressed="true">Search</button>
-  <button id="m-nzb" aria-pressed="false">NZB link</button>
-</div>
+  <div id="msg" class="msg" role="status" aria-live="polite"></div>
 
-<form id="f-search"><input id="q" type="search" placeholder="Show or movie, e.g. Frieren S01E05 1080p" autocomplete="off" required><button>Search</button></form>
-<form id="f-nzb" class="hide"><input id="nzb" type="url" placeholder="https://…/release.nzb" autocomplete="off" required><button>Play</button></form>
+  <section id="player" aria-label="Player">
+    <video id="v" controls playsinline preload="metadata"></video>
+    <div class="name" id="pname"></div>
+    <div class="row">
+      <button id="vlc">Open in VLC</button>
+      <button id="copy" class="ghost">Copy link</button>
+    </div>
+    <div class="note">Browsers play H.264 and AAC. For HEVC, Dolby audio or subtitles, open it in VLC.</div>
+  </section>
 
-<div id="msg" class="msg" role="status"></div>
+  <ul id="results" class="list"></ul>
 
-<section id="player" aria-label="Player">
-  <video id="v" controls playsinline preload="metadata"></video>
-  <div class="name" id="pname"></div>
-  <div class="row">
-    <button id="vlc">Open in VLC</button>
-    <button id="copy" class="ghost">Copy link</button>
-  </div>
-  <div class="note">Browsers play H.264 and AAC. For HEVC, Dolby audio or subtitles, open it in VLC.</div>
-</section>
-
-<ul id="results"></ul>
-
-<h2 id="rh" class="hide">Recent</h2>
-<ul id="recent"></ul>
-
+  <h2 id="rh" class="hide">Recent</h2>
+  <ul id="recent" class="list"></ul>
 </main>
+
 <main id="setup" class="hide">
-<div id="smsg" class="msg" role="status"></div>
+  <div id="smsg" class="msg" role="status" aria-live="polite"></div>
 
-<h2>Stremio addon</h2>
-<div class="addon"><input id="addon" readonly aria-label="Addon URL"><button id="copyaddon" class="ghost">Copy</button></div>
-<p class="msg">Paste this link into Stremio's addon search, or <a id="install" href="#">install it directly</a>. Stremio needs https for servers other than localhost, so put this behind your reverse proxy.</p>
+  <h2>Stremio addon</h2>
+  <section class="card">
+    <div class="addon">
+      <input id="addon" readonly aria-label="Addon URL">
+      <button id="copyaddon" class="ghost" type="button">Copy</button>
+    </div>
+    <p class="msg">Paste this into Stremio's addon search, or <a id="install" href="#">install it directly</a>. Stremio needs https for servers other than localhost, so keep this behind your reverse proxy.</p>
+  </section>
 
-<h2>Usenet providers</h2>
-<ul id="plist"></ul>
-<p id="pnote" class="msg"></p>
-<form id="f-prov" class="stack">
-  <div class="fields">
-    <label>Name<input name="name" placeholder="Optional"></label>
-    <label>Host<input name="host" placeholder="news.provider.com" required></label>
-    <label>Port<input name="port" type="number" value="563"></label>
-    <label>Username<input name="username" autocomplete="off"></label>
-    <label>Password<input name="password" type="password" autocomplete="new-password"></label>
-    <label>Connections<input name="maxConnections" type="number" value="20" min="1" max="100"></label>
-  </div>
-  <label class="chk"><input name="tls" type="checkbox" checked>Use TLS</label>
-  <label class="chk"><input name="isBackup" type="checkbox">Backup only, used when the main provider is missing articles</label>
-  <p><button>Add provider</button></p>
-</form>
+  <h2>Usenet providers</h2>
+  <ul id="plist" class="list"></ul>
+  <p id="pnote" class="msg"></p>
+  <details class="card">
+    <summary>Add a provider</summary>
+    <form id="f-prov" class="stack">
+      <div class="fields">
+        <label>Name<input name="name" placeholder="Optional" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+        <label>Host<input name="host" placeholder="news.provider.com" autocomplete="off" autocapitalize="none" spellcheck="false" required></label>
+        <label>Port<input name="port" type="number" inputmode="numeric" value="563"></label>
+        <label>Username<input name="username" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+        <label>Password<input name="password" type="password" autocomplete="new-password"></label>
+        <label>Connections<input name="maxConnections" type="number" inputmode="numeric" value="20" min="1" max="100"></label>
+      </div>
+      <label class="chk"><input name="tls" type="checkbox" checked>Use TLS</label>
+      <label class="chk"><input name="isBackup" type="checkbox">Backup only, used when the main provider is missing articles</label>
+      <p><button>Add provider</button></p>
+    </form>
+  </details>
 
-<h2>Indexers</h2>
-<ul id="ilist"></ul>
-<p class="msg">Any Newznab indexer works, including NZBHydra2 and Prowlarr (use the indexer's Newznab URL and API key).</p>
-<form id="f-idx" class="stack">
-  <div class="fields">
-    <label>Name<input name="name" placeholder="Optional"></label>
-    <label>URL<input name="url" type="url" placeholder="https://indexer.example" required></label>
-    <label>API key<input name="apiKey" type="password" autocomplete="off"></label>
-  </div>
-  <p><button>Add indexer</button></p>
-</form>
+  <h2>Indexers</h2>
+  <p class="msg">Any Newznab indexer works, including NZBHydra2, Prowlarr and most direct indexers.</p>
+  <ul id="ilist" class="list"></ul>
+  <details class="card">
+    <summary>Add an indexer</summary>
+    <form id="f-idx" class="stack">
+      <div class="fields">
+        <label>Name<input name="name" placeholder="Optional"></label>
+        <label>URL<input name="url" type="url" placeholder="https://indexer.example" autocomplete="off" autocapitalize="none" spellcheck="false" required></label>
+        <label>API key<input name="apiKey" type="password" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+      </div>
+      <p><button>Add indexer</button></p>
+    </form>
+  </details>
 
-<h2>Addon results</h2>
-<form id="f-prefs" class="stack">
-  <div class="fields">
-    <label>Largest file in GB, 0 for no limit<input name="maxSizeGB" id="maxSize" type="number" step="0.5" min="0"></label>
-    <label>Streams per title<input name="maxResults" id="maxRes" type="number" min="1" max="60"></label>
-  </div>
-  <p><button>Save</button></p>
-</form>
+  <h2>Addon results</h2>
+  <section class="card">
+    <form id="f-prefs" class="stack">
+      <div class="fields">
+        <label>Largest file in GB, 0 for no limit<input name="maxSizeGB" id="maxSize" type="number" inputmode="decimal" step="0.5" min="0"></label>
+        <label>Streams per title<input name="maxResults" id="maxRes" type="number" inputmode="numeric" min="1" max="60"></label>
+      </div>
+      <p><button>Save</button></p>
+    </form>
+  </section>
 </main>
 
 <script>
