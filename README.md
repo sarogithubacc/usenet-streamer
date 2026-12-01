@@ -4,7 +4,7 @@ Minimal Usenet streamer: NZB -> NNTP (pipelined, multi-connection) -> yEnc decod
 Core extracted from AIOStreams' built-in engine (see NOTICE).
 
     cp .env.example .env   # fill in provider details + KEY
-    docker compose up -d --build
+    docker compose up -d --build        # build locally, or pull the prebuilt image (below)
 
 Play: `http://HOST:8787/play?nzb=<url-encoded NZB URL>&key=KEY` (302 -> /stream/<hash>/<file>).
 Open that URL in VLC/mpv/Stremio-as-external-player. Seeking works via Range requests.
@@ -23,3 +23,12 @@ RAR/7z (stored) streaming, PAR2 filename recovery for obfuscated posts, Stremio 
 
 ## Web UI
 Open `http://HOST:8787/?key=KEY`. Search needs PROWLARR_URL/PROWLARR_KEY; the NZB link tab works without.
+
+## Prebuilt Docker image
+Pushing to `main` builds `ghcr.io/<you>/mystreamer:latest` (amd64 + arm64) via GitHub Actions.
+Private repo means a private image, so log in once on the VPS with a token that has `read:packages`:
+
+    echo TOKEN | docker login ghcr.io -u YOUR_GITHUB_USER --password-stdin
+    GHCR_OWNER=your-github-user docker compose pull && GHCR_OWNER=your-github-user docker compose up -d
+
+(Put `GHCR_OWNER=...` in `.env` too if you prefer.)

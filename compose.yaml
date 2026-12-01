@@ -1,7 +1,10 @@
 services:
   mystreamer:
-    build: .
+    image: ghcr.io/${GHCR_OWNER:-CHANGE_ME}/mystreamer:latest
+    build: .            # `docker compose up -d --build` builds locally instead of pulling
     env_file: .env
     ports: ["8787:8787"]
-    volumes: ["./cache:/cache"]
+    volumes: ["cache:/cache"]
     restart: unless-stopped
+volumes:
+  cache:
