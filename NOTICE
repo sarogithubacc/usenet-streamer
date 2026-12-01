@@ -1,0 +1,4 @@
+Files under src/usenet/, src/utils/disk-backed-cache.ts are extracted from AIOStreams
+(https://github.com/Viren070/AIOStreams, AGPL-3.0). This project is therefore a derivative
+work under AGPL-3.0: fine for private use; if you let other people use a running copy over
+a network, you must offer them the corresponding source.

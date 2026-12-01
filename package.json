@@ -1,0 +1,8 @@
+{
+  "name": "mystreamer",
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": { "build": "tsc", "start": "node dist/server.js", "check": "tsc --noEmit" },
+  "dependencies": { "fast-xml-parser": "^5.2.0", "yencode": "^1.2.4" },
+  "devDependencies": { "typescript": "^5.6.0", "@types/node": "^22.0.0" }
+}

@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f1420">
+<title>mystreamer</title>
+<style>
+:root{--bg:#0f1420;--surface:#171e2e;--line:#26304a;--text:#e6eaf5;--muted:#8b96b5;--accent:#8aa2ff;--ok:#6ee7a8;--bad:#ff8a8a;
+--font:"Avenir Next","Segoe UI",system-ui,sans-serif}
+*{box-sizing:border-box}
+html{background:var(--bg);color:var(--text);font:16px/1.45 var(--font);-webkit-text-size-adjust:100%}
+body{margin:0 auto;max-width:760px;padding:max(20px,env(safe-area-inset-top)) 16px max(32px,env(safe-area-inset-bottom))}
+h1{font-size:1.9rem;letter-spacing:-.03em;margin:8px 0 18px;font-weight:700}
+h1 small{display:block;font-size:.9rem;font-weight:400;letter-spacing:0;color:var(--muted);margin-top:2px}
+h2{font-size:1rem;margin:28px 0 8px;font-weight:600}
+form{display:flex;gap:8px}
+input{flex:1;min-width:0;background:var(--surface);border:1px solid var(--line);border-radius:12px;color:var(--text);font:inherit;padding:14px 14px}
+input:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button{font:inherit;border:0;border-radius:12px;padding:0 18px;background:var(--accent);color:#0b1020;font-weight:600;cursor:pointer;min-height:44px}
+button.ghost{background:transparent;color:var(--text);border:1px solid var(--line)}
+button:disabled{opacity:.5}
+.modes{display:flex;gap:6px;margin-bottom:10px}
+.modes button{background:transparent;color:var(--muted);border:1px solid var(--line);padding:0 14px;min-height:36px;border-radius:999px;font-weight:500}
+.modes button[aria-pressed=true]{background:var(--surface);color:var(--text);border-color:var(--accent)}
+.msg{margin:12px 0;color:var(--muted)}
+.msg.err{color:var(--bad)}
+ul{list-style:none;margin:0;padding:0;border-top:1px solid var(--line)}
+li{display:grid;grid-template-columns:1fr auto;gap:2px 14px;padding:12px 2px;border-bottom:1px solid var(--line);align-items:center}
+li .t{grid-column:1;word-break:break-word;font-size:.95rem}
+li .m{grid-column:1;color:var(--muted);font-size:.82rem;display:flex;gap:14px}
+li .s{grid-column:2;grid-row:1;text-align:right;font-variant-numeric:tabular-nums;font-weight:600}
+li button{grid-column:2;grid-row:2;min-height:36px;padding:0 14px}
+#player{display:none;margin:18px 0;background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:12px}
+#player.on{display:block}
+video{width:100%;max-height:60vh;background:#000;border-radius:10px}
+#player .name{margin:10px 2px 8px;word-break:break-word;font-weight:600}
+#player .row{display:flex;gap:8px;flex-wrap:wrap}
+#player .note{margin:10px 2px 0;font-size:.82rem;color:var(--muted)}
+.hide{display:none}
+</style>
+</head>
+<body>
+<h1>mystreamer<small>Usenet to video, straight from your provider</small></h1>
+
+<div class="modes" role="group" aria-label="Source">
+  <button id="m-search" aria-pressed="true">Search</button>
+  <button id="m-nzb" aria-pressed="false">NZB link</button>
+</div>
+
+<form id="f-search"><input id="q" type="search" placeholder="Show or movie, e.g. Frieren S01E05 1080p" autocomplete="off" required><button>Search</button></form>
+<form id="f-nzb" class="hide"><input id="nzb" type="url" placeholder="https://…/release.nzb" autocomplete="off" required><button>Play</button></form>
+
+<div id="msg" class="msg" role="status"></div>
+
+<section id="player" aria-label="Player">
+  <video id="v" controls playsinline preload="metadata"></video>
+  <div class="name" id="pname"></div>
+  <div class="row">
+    <button id="vlc">Open in VLC</button>
+    <button id="copy" class="ghost">Copy link</button>
+  </div>
+  <div class="note">Browsers play H.264 and AAC. For HEVC, Dolby audio or subtitles, open it in VLC.</div>
+</section>
+
+<ul id="results"></ul>
+
+<h2 id="rh" class="hide">Recent</h2>
+<ul id="recent"></ul>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let KEY = new URLSearchParams(location.search).get('key');
+try { if (KEY) localStorage.setItem('key', KEY); else KEY = localStorage.getItem('key'); } catch {}
+const withKey = (u) => KEY ? u + (u.includes('?') ? '&' : '?') + 'key=' + encodeURIComponent(KEY) : u;
+const say = (t, err) => { $('msg').textContent = t || ''; $('msg').className = 'msg' + (err ? ' err' : ''); };
+const size = (b) => b >= 2**30 ? (b/2**30).toFixed(2)+' GB' : (b/2**20).toFixed(0)+' MB';
+const age = (d) => d < 1 ? 'today' : d < 60 ? d+' d old' : d < 730 ? Math.round(d/30)+' mo old' : Math.round(d/365)+' y old';
+
+async function api(path) {
+  const r = await fetch(withKey(path));
+  if (r.status === 401) { const k = prompt('Access key'); if (k) { KEY = k; try { localStorage.setItem('key', k); } catch {} return api(path); } throw new Error('Access key required'); }
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.error || ('Request failed (' + r.status + ')'));
+  return body;
+}
+
+function mode(m) {
+  const s = m === 'search';
+  $('f-search').classList.toggle('hide', !s); $('f-nzb').classList.toggle('hide', s);
+  $('m-search').setAttribute('aria-pressed', s); $('m-nzb').setAttribute('aria-pressed', !s);
+}
+$('m-search').onclick = () => mode('search'); $('m-nzb').onclick = () => mode('nzb');
+
+function rows(el, items, render) {
+  el.replaceChildren(...items.map((it) => {
+    const li = document.createElement('li'); render(li, it); return li;
+  }));
+}
+function row(li, o) {
+  const t = Object.assign(document.createElement('div'), { className: 't', textContent: o.title });
+  const m = document.createElement('div'); m.className = 'm';
+  for (const x of o.meta) m.append(Object.assign(document.createElement('span'), { textContent: x }));
+  const s = Object.assign(document.createElement('div'), { className: 's', textContent: o.size });
+  const b = Object.assign(document.createElement('button'), { textContent: 'Play' });
+  b.onclick = o.play;
+  li.append(t, m, s, b);
+}
+
+let current = '';
+function show(info) {
+  const abs = location.origin + withKey(info.url);
+  current = abs;
+  $('pname').textContent = info.filename;
+  $('v').src = abs;
+  $('player').classList.add('on');
+  $('player').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  $('v').play().catch(() => {});
+  $('vlc').onclick = () => { location.href = 'vlc://' + abs; };
+  say('');
+  recent();
+}
+async function play(nzb, btn) {
+  if (btn) btn.disabled = true;
+  say('Opening release…');
+  try { show(await api('/api/add?nzb=' + encodeURIComponent(nzb))); }
+  catch (e) { say(e.message, true); }
+  if (btn) btn.disabled = false;
+}
+$('copy').onclick = async () => { try { await navigator.clipboard.writeText(current); say('Link copied'); } catch { prompt('Copy this link', current); } };
+
+$('f-search').onsubmit = async (e) => {
+  e.preventDefault(); say('Searching…'); $('results').replaceChildren();
+  try {
+    const list = await api('/api/search?q=' + encodeURIComponent($('q').value));
+    if (!list.length) return say('No Usenet results. Try fewer words or a different quality tag.');
+    say(list.length + ' results');
+    rows($('results'), list, (li, r) => row(li, { title: r.title, size: size(r.size), meta: [r.indexer, age(r.age)],
+      play: (ev) => play(r.nzb, ev.target) }));
+  } catch (err) { say(err.message, true); }
+};
+$('f-nzb').onsubmit = (e) => { e.preventDefault(); play($('nzb').value, e.submitter); };
+
+async function recent() {
+  try {
+    const list = await api('/api/sessions');
+    $('rh').classList.toggle('hide', !list.length);
+    rows($('recent'), list, (li, s) => row(li, { title: s.filename, size: size(s.size), meta: ['Ready to resume'], play: () => show(s) }));
+  } catch {}
+}
+recent();
+</script>
+</body>
+</html>
