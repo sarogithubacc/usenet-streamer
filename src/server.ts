@@ -15,6 +15,7 @@ import { StatsAccumulator } from './usenet/stats/accumulator.js';
 import { FileStream } from './usenet/pool/file-stream.js';
 import { parseNzb } from './usenet/nzb/parse.js';
 import { HoleAccumulator, classifyHoles, type HoleHooks } from './usenet/holes.js';
+import { extractMainVideo, isArchiveNzb, type ExtractedVideo } from './archive.js';
 import type { Nzb, NzbFile } from './usenet/nzb/model.js';
 
 const logger = createLogger('server');
@@ -50,7 +51,7 @@ const MIME: Record<string, string> = {
   avi: 'video/x-msvideo', ts: 'video/mp2t', webm: 'video/webm',
 };
 
-interface Session { nzb: Nzb; file: NzbFile; stream: FileStream; filename: string; last: number }
+interface Session { nzb: Nzb; file: NzbFile; stream: FileStream | null; filename: string; size: number; last: number; extracted?: ExtractedVideo }
 const sessions = new Map<string, Session>();
 
 class HttpError extends Error {
@@ -77,17 +78,33 @@ async function fetchNzb(nzbUrl: string): Promise<Buffer> {
   throw new HttpError(`NZB fetch failed: ${lastStatus}`, 503);
 }
 
+const pendingExtractions = new Map<string, Promise<Session>>();
+
 async function addNzb(nzbUrl: string): Promise<Session> {
   if (!/^https?:\/\//i.test(nzbUrl)) throw new HttpError('NZB link must start with http:// or https://', 400);
   const nzb = await parseNzb(await fetchNzb(nzbUrl));
   const existing = sessions.get(nzb.hash);
   if (existing) { existing.last = Date.now(); return existing; }
+  const pending = pendingExtractions.get(nzb.hash);
+  if (pending) return pending;
 
   const videos = nzb.files
     .filter((f) => f.filename && VIDEO_RE.test(f.filename))
     .sort((a, b) => b.encodedSize - a.encodedSize);
   const file = videos[0];
   if (!file) {
+    if (isArchiveNzb(nzb)) {
+      const p = (async () => {
+        const extracted = await extractMainVideo(nzb, getPool(), cacheDir);
+        const f = nzb.files[0];
+        const s: Session = { nzb, file: f, stream: null, filename: extracted.filename, size: extracted.size, last: Date.now(), extracted };
+        sessions.set(nzb.hash, s);
+        logger.info({ hash: nzb.hash, file: s.filename, size: s.size }, 'archive session opened');
+        return s;
+      })();
+      pendingExtractions.set(nzb.hash, p);
+      try { return await p; } finally { pendingExtractions.delete(nzb.hash); }
+    }
     const names = nzb.files.map((f) => f.filename ?? f.subject).slice(0, 5).join(', ');
     throw new HttpError(`No plain video file in NZB (RAR/obfuscated not supported yet). Files: ${names}`, 422);
   }
@@ -116,14 +133,14 @@ async function addNzb(nzbUrl: string): Promise<Session> {
     { hooks: holes, fileIndex }
   );
   await stream.open();
-  const s: Session = { nzb, file, stream, filename: file.filename!, last: Date.now() };
+  const s: Session = { nzb, file, stream, filename: file.filename!, size: stream.size(), last: Date.now() };
   sessions.set(nzb.hash, s);
-  logger.info({ hash: nzb.hash, file: s.filename, size: stream.size() }, 'session opened');
+  logger.info({ hash: nzb.hash, file: s.filename, size: s.size }, 'session opened');
   return s;
 }
 
 function serve(req: http.IncomingMessage, res: http.ServerResponse, s: Session) {
-  const size = s.stream.size();
+  const size = s.size;
   const ext = s.filename.split('.').pop()!.toLowerCase();
   let start = 0, end = size; // half-open
   let status = 200;
@@ -146,6 +163,14 @@ function serve(req: http.IncomingMessage, res: http.ServerResponse, s: Session) 
   res.writeHead(status, headers);
   if (req.method === 'HEAD') return res.end();
 
+  if (s.extracted) {
+    const rs = fs.createReadStream(s.extracted.path, { start, end: end - 1 });
+    rs.on('error', (err) => { logger.warn({ err }, 'extracted read error'); res.destroy(); });
+    rs.pipe(res);
+    s.last = Date.now();
+    return;
+  }
+  if (!s.stream) { res.destroy(); return; }
   const ac = new AbortController();
   res.on('close', () => ac.abort());
   const rs = s.stream.createReadStream({ start, end }, ac.signal);
@@ -158,7 +183,7 @@ const KEY = cfg.key;
 const PUB = path.resolve(env.PUBLIC_DIR ?? 'public');
 const json = (res: http.ServerResponse, code: number, body: unknown) =>
   res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(body));
-const info = (s: Session) => ({ hash: s.nzb.hash, filename: s.filename, size: s.stream.size(),
+const info = (s: Session) => ({ hash: s.nzb.hash, filename: s.filename, size: s.size,
   url: `/stream/${s.nzb.hash}/${encodeURIComponent(s.filename)}` });
 const readJson = (req: http.IncomingMessage) => new Promise<any>((ok, no) => {
   let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => { try { ok(JSON.parse(b || '{}')); } catch (e) { no(e); } });
