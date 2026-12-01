@@ -1,7 +1,12 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import net from 'node:net';
+import tls from 'node:tls';
+import crypto from 'node:crypto';
 import { URL } from 'node:url';
+import { cfg, save, publicCfg, dataDir, type Prov, type Idx } from './config.js';
+import { searchAll, findStreams, testIndexer, resOf } from './indexers.js';
 import { createLogger } from './logging/logger.js';
 import { DEFAULT_ENGINE_OPTIONS, type ProviderConfig } from './usenet/types.js';
 import { MultiProviderPool } from './usenet/pool/multi-provider-pool.js';
@@ -14,35 +19,24 @@ import type { Nzb, NzbFile } from './usenet/nzb/model.js';
 const logger = createLogger('server');
 const env = process.env;
 
-const provider: ProviderConfig = {
-  id: 'main',
-  host: env.NNTP_HOST ?? 'localhost',
-  port: Number(env.NNTP_PORT ?? 563),
-  tls: (env.NNTP_TLS ?? '1') === '1',
-  tlsSkipVerify: env.NNTP_TLS_SKIP_VERIFY === '1',
-  username: env.NNTP_USER,
-  password: env.NNTP_PASS,
-  maxConnections: Number(env.NNTP_CONNS ?? 20),
-  pipelineDepth: Number(env.NNTP_PIPELINE ?? 1),
-  priority: 0,
-};
-
 const cacheGb = Number(env.CACHE_GB ?? 2);
-const options = {
-  ...DEFAULT_ENGINE_OPTIONS,
-  maxConcurrentDownloads: provider.maxConnections * (provider.pipelineDepth ?? 1),
-  prefetchSegments: Number(env.PREFETCH ?? 32),
-  segmentDiskCacheBytes: cacheGb * 1024 ** 3,
-  segmentDiskCachePath: cacheGb > 0 ? (env.CACHE_DIR ?? './cache') : undefined,
-};
+const cacheDir = env.CACHE_DIR ?? path.join(dataDir, 'cache');
+const cache = new SegmentCache({ arenaBytes: 64 * 1024 * 1024, diskBytes: cacheGb * 1024 ** 3,
+  diskPath: cacheGb > 0 ? cacheDir : undefined, namespace: 'segments' });
+let pool: MultiProviderPool | undefined;
+let options = DEFAULT_ENGINE_OPTIONS;
 
-const cache = new SegmentCache({
-  arenaBytes: 64 * 1024 * 1024,
-  diskBytes: cacheGb > 0 ? options.segmentDiskCacheBytes : 0,
-  diskPath: options.segmentDiskCachePath,
-  namespace: 'segments',
-});
-const pool = new MultiProviderPool([provider], options, cache, new StatsAccumulator());
+function getPool(): MultiProviderPool {
+  if (pool) return pool;
+  if (!cfg.providers.length) throw new Error('Add a Usenet provider in Setup first.');
+  const providers: ProviderConfig[] = cfg.providers.map((p, i) => ({ ...p, priority: i, pipelineDepth: 1 }));
+  options = { ...DEFAULT_ENGINE_OPTIONS,
+    maxConcurrentDownloads: providers.reduce((n, p) => n + p.maxConnections, 0),
+    prefetchSegments: Number(env.PREFETCH ?? 32), segmentDiskCacheBytes: cacheGb * 1024 ** 3,
+    segmentDiskCachePath: cacheGb > 0 ? cacheDir : undefined };
+  return (pool = new MultiProviderPool(providers, options, cache, new StatsAccumulator()));
+}
+function resetPool() { pool?.close(); pool = undefined; sessions.clear(); }
 
 const VIDEO_RE = /\.(mkv|mp4|m4v|avi|ts|webm)$/i;
 const MIME: Record<string, string> = {
@@ -69,7 +63,7 @@ async function addNzb(nzbUrl: string): Promise<Session> {
     throw new Error(`No plain video file in NZB (RAR/obfuscated not supported yet). Files: ${names}`);
   }
   const stream = new FileStream(
-    pool,
+    getPool(),
     { segments: file.segments, filename: file.filename },
     nzb.hash,
     options
@@ -113,44 +107,130 @@ function serve(req: http.IncomingMessage, res: http.ServerResponse, s: Session) 
   s.last = Date.now();
 }
 
-const KEY = env.KEY;
+const KEY = cfg.key;
 const PUB = path.resolve(env.PUBLIC_DIR ?? 'public');
 const json = (res: http.ServerResponse, code: number, body: unknown) =>
   res.writeHead(code, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
 const info = (s: Session) => ({ hash: s.nzb.hash, filename: s.filename, size: s.stream.size(),
   url: `/stream/${s.nzb.hash}/${encodeURIComponent(s.filename)}` });
+const readJson = (req: http.IncomingMessage) => new Promise<any>((ok, no) => {
+  let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => { try { ok(JSON.parse(b || '{}')); } catch (e) { no(e); } });
+});
+const rid = () => crypto.randomBytes(6).toString('hex');
+
+/** Open one NNTP connection and authenticate, to verify host, port, TLS and login. */
+function testProvider(p: Prov): Promise<string> {
+  return new Promise((ok, no) => {
+    const sock = p.tls ? tls.connect({ host: p.host, port: p.port, servername: p.host }) : net.connect(p.port, p.host);
+    const t = setTimeout(() => { sock.destroy(); no(new Error('Timed out connecting')); }, 12_000);
+    const done = (e?: Error, m = 'Connected and signed in') => { clearTimeout(t); sock.destroy(); e ? no(e) : ok(m); };
+    let step = 0, buf = '';
+    sock.on('error', (e) => done(e));
+    sock.on('data', (d) => {
+      buf += d; if (!buf.includes('\r\n')) return;
+      const code = Number(buf.slice(0, 3)); buf = '';
+      if (step === 0) { if (code !== 200 && code !== 201) return done(new Error('Unexpected greeting ' + code));
+        if (!p.username) return done(undefined, 'Connected (no login set)'); sock.write(`AUTHINFO USER ${p.username}\r\n`); step = 1; }
+      else if (step === 1) { if (code === 281) return done(); if (code !== 381) return done(new Error('Login rejected'));
+        sock.write(`AUTHINFO PASS ${p.password ?? ''}\r\n`); step = 2; }
+      else done(code === 281 ? undefined : new Error('Wrong username or password'));
+    });
+  });
+}
+
+const origin = (req: http.IncomingMessage) =>
+  env.BASE_URL ?? `${req.headers['x-forwarded-proto'] ?? 'http'}://${req.headers['x-forwarded-host'] ?? req.headers.host}`;
+const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*' };
+
 const server = http.createServer(async (req, res) => {
   try {
+    for (const [k, v] of Object.entries(cors)) res.setHeader(k, v);
+    if (req.method === 'OPTIONS') return void res.writeHead(204).end();
     const url = new URL(req.url ?? '/', 'http://x');
-    if (url.pathname === '/' || url.pathname === '/index.html')
+    let p = url.pathname;
+    const prefixed = p.startsWith(`/${KEY}/`);
+    if (prefixed) p = p.slice(KEY.length + 1); // Stremio style: /<key>/manifest.json
+    if (p === '/' || p === '/index.html')
       return void res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(fs.readFileSync(path.join(PUB, 'index.html')));
-    if (KEY && url.searchParams.get('key') !== KEY) return void res.writeHead(401).end('unauthorized');
+    if (!prefixed && url.searchParams.get('key') !== KEY) return void json(res, 401, { error: 'Access key required' });
 
-    if (url.pathname === '/api/sessions')
-      return json(res, 200, [...sessions.values()].sort((a, b) => b.last - a.last).map(info));
-    if (url.pathname === '/api/add')
-      return json(res, 200, info(await addNzb(url.searchParams.get('nzb') ?? '')));
-    if (url.pathname === '/api/search') {
-      if (!env.PROWLARR_URL || !env.PROWLARR_KEY)
-        return json(res, 501, { error: 'Search is off. Set PROWLARR_URL and PROWLARR_KEY, or use the NZB link tab.' });
-      const q = encodeURIComponent(url.searchParams.get('q') ?? '');
-      const r = await fetch(`${env.PROWLARR_URL}/api/v1/search?query=${q}&type=search&limit=60`, { headers: { 'X-Api-Key': env.PROWLARR_KEY } });
-      if (!r.ok) throw new Error(`Prowlarr returned ${r.status}`);
-      const items = (await r.json()) as any[];
-      return json(res, 200, items.filter((i) => i.protocol === 'usenet' && i.downloadUrl)
-        .map((i) => ({ title: i.title, size: i.size, indexer: i.indexer, age: i.age, nzb: i.downloadUrl })));
+    // ---- Stremio addon ----
+    if (p === '/manifest.json')
+      return json(res, 200, { id: 'community.mystreamer', version: '0.1.0', name: 'mystreamer',
+        description: 'Usenet streaming from your own provider', resources: ['stream'], types: ['movie', 'series'],
+        idPrefixes: ['tt'], catalogs: [], behaviorHints: { configurable: false } });
+    const sm = /^\/stream\/(movie|series)\/([^/]+)\.json$/.exec(p);
+    if (sm) {
+      const type = sm[1], id = decodeURIComponent(sm[2]);
+      const max = cfg.settings.maxSizeGB * 1024 ** 3;
+      const hits = (await findStreams(cfg.indexers, type, id))
+        .filter((h) => !max || h.size <= max)
+        .sort((a, b) => resOf(b.title) - resOf(a.title) || b.size - a.size)
+        .slice(0, cfg.settings.maxResults);
+      const base = origin(req);
+      return json(res, 200, { streams: hits.map((h) => {
+        const r = resOf(h.title);
+        return { name: `mystreamer${r ? '\n' + r + 'p' : ''}`,
+          title: `${h.title}\n${(h.size / 2 ** 30).toFixed(2)} GB  ${h.indexer}`,
+          url: `${base}/${KEY}/play?n=${Buffer.from(h.nzb).toString('base64url')}`,
+          behaviorHints: { notWebReady: true, bingeGroup: `mystreamer-${r}` } };
+      }) });
     }
-    // /play?nzb=<url>  -> adds the NZB and redirects to the byte-serving URL
-    if (url.pathname === '/play') {
-      const s = await addNzb(url.searchParams.get('nzb') ?? '');
-      const q = KEY ? `?key=${encodeURIComponent(KEY)}` : '';
-      return void res.writeHead(302, { Location: `/stream/${s.nzb.hash}/${encodeURIComponent(s.filename)}${q}` }).end();
+
+    // ---- Setup API ----
+    if (p === '/api/config')
+      return json(res, 200, { ...publicCfg(), addon: `${origin(req)}/${KEY}/manifest.json` });
+    if (p === '/api/save' && req.method === 'POST') {
+      const { kind, item } = await readJson(req);
+      if (kind === 'settings') {
+        cfg.settings = { maxSizeGB: Math.max(0, Number(item.maxSizeGB) || 0), maxResults: Math.min(60, Math.max(1, Number(item.maxResults) || 20)) };
+      } else if (kind === 'provider') {
+        const old = cfg.providers.find((x) => x.id === item.id);
+        if (!item.host) throw new Error('Host is required');
+        const v: Prov = { id: old?.id ?? rid(), name: item.name || item.host, host: String(item.host).trim(), port: Number(item.port) || 563,
+          tls: !!item.tls, username: item.username || undefined, password: item.password || old?.password,
+          maxConnections: Math.min(100, Math.max(1, Number(item.maxConnections) || 20)), isBackup: !!item.isBackup };
+        old ? Object.assign(old, v) : cfg.providers.push(v);
+        resetPool();
+      } else if (kind === 'indexer') {
+        const old = cfg.indexers.find((x) => x.id === item.id);
+        if (!/^https?:\/\//.test(item.url ?? '')) throw new Error('Indexer URL must start with http:// or https://');
+        const v: Idx = { id: old?.id ?? rid(), name: item.name || new URL(item.url).host, url: String(item.url).trim(), apiKey: item.apiKey || old?.apiKey || '' };
+        old ? Object.assign(old, v) : cfg.indexers.push(v);
+      } else throw new Error('Unknown kind');
+      save(); return json(res, 200, publicCfg());
     }
-    // /stream/<hash>/<filename>  -> HTTP range serving
-    const m = /^\/stream\/([0-9a-f]+)\//.exec(url.pathname);
+    if (p === '/api/delete' && req.method === 'POST') {
+      const { kind, id } = await readJson(req);
+      if (kind === 'provider') { cfg.providers = cfg.providers.filter((x) => x.id !== id); resetPool(); }
+      else if (kind === 'indexer') cfg.indexers = cfg.indexers.filter((x) => x.id !== id);
+      save(); return json(res, 200, publicCfg());
+    }
+    if (p === '/api/test' && req.method === 'POST') {
+      const { kind, id } = await readJson(req);
+      const target = kind === 'provider' ? cfg.providers.find((x) => x.id === id) : cfg.indexers.find((x) => x.id === id);
+      if (!target) throw new Error('Not found');
+      return json(res, 200, { ok: true, message: await (kind === 'provider' ? testProvider(target as Prov) : testIndexer(target as Idx)) });
+    }
+
+    // ---- Watch UI API ----
+    if (p === '/api/search') {
+      if (!cfg.indexers.length) return json(res, 501, { error: 'Add an indexer in Setup first, or use the NZB link tab.' });
+      return json(res, 200, await searchAll(cfg.indexers, { t: 'search', q: url.searchParams.get('q') ?? '' }));
+    }
+    if (p === '/api/sessions') return json(res, 200, [...sessions.values()].sort((a, b) => b.last - a.last).map(info));
+    if (p === '/api/add') return json(res, 200, info(await addNzb(url.searchParams.get('nzb') ?? '')));
+
+    // ---- Playback ----
+    if (p === '/play') { // add the NZB, then redirect to the byte-serving URL
+      const n = url.searchParams.get('n');
+      const s = await addNzb(n ? Buffer.from(n, 'base64url').toString() : url.searchParams.get('nzb') ?? '');
+      return void res.writeHead(302, { Location: `/${KEY}/stream/${s.nzb.hash}/${encodeURIComponent(s.filename)}` }).end();
+    }
+    const m = /^\/stream\/([0-9a-f]+)\//.exec(p);
     if (m) {
       const s = sessions.get(m[1]);
-      if (!s) return void res.writeHead(404).end('unknown session; hit /play?nzb=... first');
+      if (!s) return void res.writeHead(404).end('Session expired. Start playback again.');
       return serve(req, res, s);
     }
     res.writeHead(404).end('not found');
@@ -161,11 +241,11 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-// drop idle sessions
-setInterval(() => {
-  for (const [k, s] of sessions) if (Date.now() - s.last > 60 * 60_000) sessions.delete(k);
-}, 5 * 60_000).unref();
+setInterval(() => { for (const [k, s] of sessions) if (Date.now() - s.last > 60 * 60_000) sessions.delete(k); }, 5 * 60_000).unref();
 
 const port = Number(env.PORT ?? 8787);
-server.listen(port, () => logger.info({ port }, 'listening'));
+server.listen(port, () => {
+  logger.info({ port }, 'listening');
+  console.log(`\n  Open:  http://localhost:${port}/?key=${KEY}\n  Addon: <your-public-url>/${KEY}/manifest.json\n`);
+});
 export { addNzb, server };

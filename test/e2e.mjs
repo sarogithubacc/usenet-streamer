@@ -51,12 +51,12 @@ const nzbXml = `<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.new
 const nzbSrv = http.createServer((q, r) => r.writeHead(200, { 'Content-Type': 'application/x-nzb' }).end(nzbXml));
 await new Promise((r) => nzbSrv.listen(11920, r));
 
-Object.assign(process.env, { NNTP_HOST: '127.0.0.1', NNTP_PORT: '11919', NNTP_TLS: '0', NNTP_USER: 'u', NNTP_PASS: 'p', NNTP_CONNS: '4', PORT: '8788', CACHE_GB: '0' });
+Object.assign(process.env, { NNTP_HOST: '127.0.0.1', NNTP_PORT: '11919', NNTP_TLS: '0', NNTP_USER: 'u', NNTP_PASS: 'p', NNTP_CONNS: '4', PORT: '8788', CACHE_GB: '0', KEY: 'k', DATA_DIR: '/tmp/ms-data-' + Date.now() });
 await import('../dist/server.js');
 await new Promise((r) => setTimeout(r, 300));
 
 const base = 'http://127.0.0.1:8788';
-const redir = await fetch(`${base}/play?nzb=${encodeURIComponent('http://127.0.0.1:11920/x.nzb')}`, { redirect: 'manual' });
+const redir = await fetch(`${base}/play?nzb=${encodeURIComponent('http://127.0.0.1:11920/x.nzb')}&key=k`, { redirect: 'manual' });
 const loc = redir.headers.get('location');
 console.log('play ->', redir.status, loc);
 
@@ -79,6 +79,24 @@ const suffix = await fetch(base + loc, { headers: { Range: 'bytes=-1000' } });
 check('suffix range -1000', Buffer.from(await suffix.arrayBuffer()).equals(data.subarray(FILE_SIZE - 1000)));
 const bad = await fetch(base + loc, { headers: { Range: `bytes=${FILE_SIZE + 5}-` } });
 check('out-of-range -> 416', bad.status === 416);
+// Setup API + mock Newznab indexer + Stremio manifest
+const nab = http.createServer((q, r) => r.writeHead(200, { 'Content-Type': 'application/xml' }).end(q.url.includes('t=caps') ? '<?xml version="1.0"?><caps><server title="mock"/></caps>' : `<?xml version="1.0"?><rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel><item><title>Show.S01E01.1080p</title><link>http://127.0.0.1:11920/x.nzb</link><pubDate>Mon, 30 Nov 2026 00:00:00 +0000</pubDate><enclosure url="http://127.0.0.1:11920/x.nzb" length="2345678" type="application/x-nzb"/></item></channel></rss>`));
+await new Promise((r) => nab.listen(11921, r));
+const post = (p, b) => fetch(`${base}${p}?key=k`, { method: 'POST', body: JSON.stringify(b) }).then((r) => r.json());
+const c = await post('/api/save', { kind: 'indexer', item: { name: 'mock', url: 'http://127.0.0.1:11921', apiKey: 'secret' } });
+check('indexer saved, key not leaked', c.indexers.length === 1 && !JSON.stringify(c).includes('secret'));
+const ix = c.indexers[0].id;
+check('indexer test', (await post('/api/test', { kind: 'indexer', id: ix })).message === 'Connected');
+const found = await (await fetch(`${base}/api/search?q=show&key=k`)).json();
+check('search via indexer', found.length === 1 && found[0].size === 2345678 && found[0].indexer === 'mock');
+const pc = await (await fetch(`${base}/api/config?key=k`)).json();
+check('provider test (fake NNTP)', (await post('/api/test', { kind: 'provider', id: pc.providers[0].id })).ok === true);
+const man = await (await fetch(`${base}/k/manifest.json`)).json();
+check('stremio manifest at /<key>/manifest.json', man.resources[0] === 'stream' && man.idPrefixes[0] === 'tt');
+check('no key -> 401', (await fetch(`${base}/api/config`)).status === 401);
+const nzbB64 = Buffer.from(found[0].nzb).toString('base64url');
+const pl = await fetch(`${base}/k/play?n=${nzbB64}`, { redirect: 'manual' });
+check('addon-style /<key>/play?n= redirects', pl.status === 302 && pl.headers.get('location').startsWith('/k/stream/'));
 console.log('NNTP BODY commands issued:', bodyCount);
 console.log(fails ? `${fails} FAILED` : 'ALL PASSED');
 process.exit(fails ? 1 : 0);
