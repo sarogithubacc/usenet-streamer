@@ -15,7 +15,7 @@ Settings live in the `data` volume (`/data/config.json`, also the segment cache)
 ## Supported
 Releases with a plain .mkv/.mp4/.avi. Newznab indexers (NZBHydra2, Prowlarr and most direct indexers). Several providers with backup failover.
 
-## Not yet (AIOStreams has these under `pool/archive`, `pool/inspect`, `par2`)
+## Not yet
 Stored-RAR/7z streaming, PAR2 filename recovery for obfuscated posts, dead-release blocklist, pre-checking releases before listing them.
 
 ## Test
