@@ -135,7 +135,7 @@ function serve(req: http.IncomingMessage, res: http.ServerResponse, s: Session) 
 const KEY = cfg.key;
 const PUB = path.resolve(env.PUBLIC_DIR ?? 'public');
 const json = (res: http.ServerResponse, code: number, body: unknown) =>
-  res.writeHead(code, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
+  res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(body));
 const info = (s: Session) => ({ hash: s.nzb.hash, filename: s.filename, size: s.stream.size(),
   url: `/stream/${s.nzb.hash}/${encodeURIComponent(s.filename)}` });
 const readJson = (req: http.IncomingMessage) => new Promise<any>((ok, no) => {
@@ -188,7 +188,8 @@ const server = http.createServer(async (req, res) => {
     const prefixed = p.startsWith(`/${KEY}/`);
     if (prefixed) p = p.slice(KEY.length + 1); // Stremio style: /<key>/manifest.json
     if (p === '/' || p === '/index.html')
-      return void res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(fs.readFileSync(path.join(PUB, 'index.html')));
+      return void res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
+        .end(fs.readFileSync(path.join(PUB, 'index.html')));
     if (!prefixed && url.searchParams.get('key') !== KEY) return void json(res, 401, { error: 'Access key required' });
 
     // ---- Stremio addon ----
