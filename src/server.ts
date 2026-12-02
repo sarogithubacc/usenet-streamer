@@ -22,12 +22,12 @@ import {
 } from './usenet/holes.js';
 import {
   openArchiveNzbVideo,
-  isArchiveNzb,
   pickVideoFile,
   hasArchiveContent,
   looksLikeSample,
   detectPlainMedia,
   openJoinedMediaNzb,
+  recoverPar2Names,
 } from './usenet/pool/archive-adapter.js';
 import { extensionForFormat } from './usenet/pool/file-type.js';
 import { wrapMatroskaHoleFill } from './usenet/ebml/hole-fill-transform.js';
@@ -247,9 +247,24 @@ async function addNzb(nzbUrl: string): Promise<Session> {
 
   const holeBytes = new HoleByteMap();
   const voidPlan = new MatroskaVoidPlan();
-  const archiveContent = hasArchiveContent(nzb);
+  let archiveContent = hasArchiveContent(nzb);
   let file = pickVideoFile(nzb);
   let filenameOverride: string | undefined;
+  // Fully obfuscated posts: recover real names from PAR2 before choosing a
+  // file. This can turn an unknown set into a named media file or 7z set.
+  if (!file && !archiveContent) {
+    if (await recoverPar2Names(nzb, getPool())) {
+      archiveContent = hasArchiveContent(nzb);
+      file = pickVideoFile(nzb);
+      if (
+        file &&
+        archiveContent &&
+        (looksLikeSample(file.filename!) || file.encodedSize < 20 * 2 ** 20)
+      ) {
+        file = undefined;
+      }
+    }
+  }
   // A tiny/sample plain file next to an archive (extras, proof clips) must not
   // shadow the feature that lives inside the archive.
   if (
@@ -260,7 +275,7 @@ async function addNzb(nzbUrl: string): Promise<Session> {
     file = undefined;
   }
   // Obfuscated posts carry random names; the container magic decides.
-  if (!file && !isArchiveNzb(nzb)) {
+  if (!file && !archiveContent) {
     const detected = await detectPlainMedia(nzb, getPool());
     if (detected) {
       file = detected.file;
@@ -289,34 +304,33 @@ async function addNzb(nzbUrl: string): Promise<Session> {
     }
   }
   if (!file) {
-    if (archiveContent) {
-      const p = (async () => {
-        let archiveSize = 0;
-        const opened = await openArchiveNzbVideo(nzb, getPool(), options, {
-          onHole: archiveHolePolicy(holeBytes, () => archiveSize, () => {
-            markBlockedUrl(nzbUrl, 'archive damage exceeds pad caps');
-          }),
-          holeBytes,
-        });
-        archiveSize = opened.size;
-        const s: Session = {
-          nzb, file: nzb.files[0], stream: opened.stream,
-          filename: opened.filename, size: opened.size, last: Date.now(), nzbUrl,
-          holeBytes, voidPlan, matroska: isMatroska(opened.filename),
-          cachedLayout: opened.cached,
-        };
-        sessions.set(nzb.hash, s);
-        logger.info(
-          { hash: nzb.hash, file: s.filename, size: s.size, cachedLayout: opened.cached },
-          'archive session opened'
-        );
-        return s;
-      })();
-      pendingExtractions.set(nzb.hash, p);
-      try { return await p; } finally { pendingExtractions.delete(nzb.hash); }
-    }
-    const names = nzb.files.map((f) => f.filename ?? f.subject).slice(0, 5).join(', ');
-    throw new HttpError(`No streamable video or supported archive in NZB. Files: ${names}`, 422);
+    // No name-based video: this may still be an archive with obfuscated volume
+    // names (RAR identity recovery) or a numeric-split archive. Archive open
+    // inspects all supported sets and throws a definitive error if none play.
+    const p = (async () => {
+      let archiveSize = 0;
+      const opened = await openArchiveNzbVideo(nzb, getPool(), options, {
+        onHole: archiveHolePolicy(holeBytes, () => archiveSize, () => {
+          markBlockedUrl(nzbUrl, 'archive damage exceeds pad caps');
+        }),
+        holeBytes,
+      });
+      archiveSize = opened.size;
+      const s: Session = {
+        nzb, file: nzb.files[0], stream: opened.stream,
+        filename: opened.filename, size: opened.size, last: Date.now(), nzbUrl,
+        holeBytes, voidPlan, matroska: isMatroska(opened.filename),
+        cachedLayout: opened.cached,
+      };
+      sessions.set(nzb.hash, s);
+      logger.info(
+        { hash: nzb.hash, file: s.filename, size: s.size, cachedLayout: opened.cached },
+        'archive session opened'
+      );
+      return s;
+    })();
+    pendingExtractions.set(nzb.hash, p);
+    try { return await p; } finally { pendingExtractions.delete(nzb.hash); }
   }
 
   // Survive isolated dead articles: zero-fill small confirmed holes instead of

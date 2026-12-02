@@ -14,6 +14,11 @@ import {
   type NumericSplitGroup,
 } from './archive/archive-volume.js';
 import {
+  groupByVolumeIdentity,
+  identifyRarVolume,
+  type IdentifiedFile,
+} from './archive/volume-identity.js';
+import {
   deserializeArchiveLayout,
   rebuildArchiveStream,
   serializeArchiveLayout,
@@ -41,6 +46,7 @@ import {
   type HoleHooks,
 } from '../holes.js';
 import { JoinedStream, type JoinedMember } from './joined-stream.js';
+import { decodePar2, par2Md5_16k } from '../par2/decode.js';
 import { createLogger } from '../../logging/logger.js';
 
 const logger = createLogger('archive-adapter');
@@ -132,12 +138,15 @@ function firstSegmentOf(file: NzbFile): NzbFile['segments'][number] | undefined 
 }
 
 /** Probe only the leading bytes, enough for magic detection. */
-async function probeFileType(
+async function probeHeadBytes(
   nzb: Nzb,
   file: NzbFile,
   pool: MultiProviderPool,
-  signal?: AbortSignal
-): Promise<DetectedType | undefined> {
+  signal?: AbortSignal,
+  index?: number,
+  heads?: Map<number, Buffer>
+): Promise<Buffer | undefined> {
+  if (index !== undefined && heads?.has(index)) return heads.get(index);
   const seg = firstSegmentOf(file);
   if (!seg) return undefined;
   const data = await pool.fetchSegment(
@@ -146,7 +155,165 @@ async function probeFileType(
     signal,
     CommandPriority.High
   );
-  return detectFileType(data.body.subarray(0, 16 * 1024), file.filename);
+  const head = data.body.subarray(0, 16 * 1024);
+  if (index !== undefined) heads?.set(index, head);
+  return head;
+}
+
+async function probeFileType(
+  nzb: Nzb,
+  file: NzbFile,
+  pool: MultiProviderPool,
+  signal?: AbortSignal,
+  index?: number,
+  heads?: Map<number, Buffer>
+): Promise<DetectedType | undefined> {
+  const head = await probeHeadBytes(nzb, file, pool, signal, index, heads);
+  return head ? detectFileType(head, file.filename) : undefined;
+}
+
+const PAR2_MAGIC = Buffer.from('PAR2\x00PKT', 'latin1');
+const PAR2_MAX_BYTES = 32 * 1024 * 1024;
+const PAR2_PROBE_LIMIT = 24;
+
+/** Fetch a small file body (PAR2 index) with ordered segments in parallel. */
+async function fetchFileBytes(
+  nzb: Nzb,
+  file: NzbFile,
+  pool: MultiProviderPool,
+  signal?: AbortSignal
+): Promise<Buffer> {
+  const segs = [...file.segments].sort((a, b) => a.number - b.number);
+  const limit = pLimit(8);
+  const parts = await Promise.all(
+    segs.map((seg) =>
+      limit(() =>
+        pool.fetchSegment(
+          { messageId: seg.messageId, number: seg.number, bytes: seg.bytes },
+          nzb.hash,
+          signal,
+          CommandPriority.Low
+        )
+      )
+    )
+  );
+  return Buffer.concat(parts.map((d) => d.body));
+}
+
+/**
+ * Recover real filenames for obfuscated posts from the PAR2 FileDescription
+ * index (md5-of-first-16k → name). This is what makes fully obfuscated 7z
+ * volume sets groupable and gives players a proper display name. Best-effort:
+ * any failure leaves the NZB names untouched.
+ */
+export async function recoverPar2Names(
+  nzb: Nzb,
+  pool: MultiProviderPool,
+  signal?: AbortSignal,
+  heads?: Map<number, Buffer>
+): Promise<boolean> {
+  const files = nzb.files.map((file, index) => ({ file, index }));
+  const need = files.filter(
+    ({ file }) =>
+      file.segments.length > 0 &&
+      !!file.filename &&
+      isProbablyObfuscated(file.filename)
+  );
+  if (!need.length) return false;
+
+  // Prefer a name-known PAR2 index; fall back to probing unknown heads for the
+  // magic, covering posts whose PAR2 subject is obfuscated too.
+  let par2 = files
+    .filter(
+      ({ file }) =>
+        file.segments.length > 0 && /\.par2$/i.test(file.filename ?? '')
+    )
+    .sort((a, b) => a.file.encodedSize - b.file.encodedSize)[0];
+  if (!par2) {
+    const unknown = files
+      .filter(({ file }) => {
+        if (!file.segments.length) return false;
+        const type = detectFileType(Buffer.alloc(0), file.filename);
+        return (
+          type.category !== 'video' &&
+          type.category !== 'audio' &&
+          type.category !== 'archive' &&
+          type.category !== 'subtitle'
+        );
+      })
+      .sort((a, b) => a.file.encodedSize - b.file.encodedSize)
+      .slice(0, PAR2_PROBE_LIMIT);
+    const limit = pLimit(6);
+    const found: Array<{ file: NzbFile; index: number }> = [];
+    await Promise.all(
+      unknown.map(({ file, index }) =>
+        limit(async () => {
+          try {
+            const head = await probeHeadBytes(
+              nzb,
+              file,
+              pool,
+              signal,
+              index,
+              heads
+            );
+            if (head?.subarray(0, 8).equals(PAR2_MAGIC)) {
+              found.push({ file, index });
+            }
+          } catch {
+            // A dead candidate is not a reason to abort recovery.
+          }
+        })
+      )
+    );
+    par2 = found.sort((a, b) => a.file.encodedSize - b.file.encodedSize)[0];
+  }
+  if (!par2 || par2.file.encodedSize > PAR2_MAX_BYTES) return false;
+
+  let par2Index: ReturnType<typeof decodePar2> | undefined;
+  try {
+    par2Index = decodePar2(await fetchFileBytes(nzb, par2.file, pool, signal));
+  } catch (err) {
+    logger.debug(
+      { hash: nzb.hash, par2: par2.file.filename, err: (err as Error)?.message },
+      'par2 filename recovery failed'
+    );
+    return false;
+  }
+  if (!par2Index.byMd5_16k.size) return false;
+
+  const limit = pLimit(6);
+  let renamed = 0;
+  await Promise.all(
+    need.map(({ file, index: fileIndex }) =>
+      limit(async () => {
+        try {
+          const head = await probeHeadBytes(
+            nzb,
+            file,
+            pool,
+            signal,
+            fileIndex,
+            heads
+          );
+          if (!head) return;
+          const desc = par2Index.byMd5_16k.get(par2Md5_16k(head));
+          if (!desc || !desc.filename || desc.filename === file.filename) return;
+          file.filename = desc.filename;
+          renamed++;
+        } catch {
+          // Keep the original name on any probe failure.
+        }
+      })
+    )
+  );
+  if (renamed) {
+    logger.info(
+      { hash: nzb.hash, renamed, par2: par2.file.filename },
+      'recovered filenames from par2'
+    );
+  }
+  return renamed > 0;
 }
 
 /**
@@ -183,7 +350,7 @@ export async function detectPlainMedia(
     if (c.type.streamable) return { file: c.file, index: c.index, type: c.type };
     probes++;
     try {
-      const type = await probeFileType(nzb, c.file, pool, signal);
+      const type = await probeFileType(nzb, c.file, pool, signal, c.index);
       if (type?.streamable) return { file: c.file, index: c.index, type };
     } catch (err) {
       // A dead article on a non-target file must not veto the release.
@@ -205,7 +372,8 @@ export async function detectPlainMedia(
 async function numericSplitArchiveSets(
   nzb: Nzb,
   pool: MultiProviderPool,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  heads?: Map<number, Buffer>
 ): Promise<ArchiveSetSpec[]> {
   const groups: NumericSplitGroup[] = groupNumericSplitSets(fileRefs(nzb));
   const sets: ArchiveSetSpec[] = [];
@@ -214,7 +382,7 @@ async function numericSplitArchiveSets(
     const first = firstIndex !== undefined ? nzb.files[firstIndex] : undefined;
     if (!first) continue;
     try {
-      const type = await probeFileType(nzb, first, pool, signal);
+      const type = await probeFileType(nzb, first, pool, signal, firstIndex, heads);
       if (type?.category === 'archive' && (type.format === 'rar' || type.format === '7z')) {
         sets.push({
           kind: type.format,
@@ -233,12 +401,78 @@ async function numericSplitArchiveSets(
   return sets;
 }
 
+/**
+ * Recover RAR sets whose filenames carry no volume scheme (fully obfuscated
+ * posts): probe each unplaced file's head, read the volume identity from the
+ * RAR headers, then rebuild a complete split chain. RAR only; split-7z volumes
+ * after `.7z.001` have no per-volume header.
+ */
+async function identityRarArchiveSets(
+  nzb: Nzb,
+  pool: MultiProviderPool,
+  signal?: AbortSignal,
+  heads?: Map<number, Buffer>
+): Promise<ArchiveSetSpec[]> {
+  const numeric = new Set(
+    groupNumericSplitSets(fileRefs(nzb)).flatMap((g) =>
+      g.members.map((m) => m.index)
+    )
+  );
+  const candidates = nzb.files
+    .map((file, index) => ({ file, index }))
+    .filter(({ file, index }) => {
+      if (!file.segments.length || numeric.has(index)) return false;
+      const name = file.filename ?? '';
+      if (archiveKindOf(name)) return false;
+      const type = detectFileType(Buffer.alloc(0), name);
+      return (
+        type.category !== 'par2' &&
+        type.category !== 'subtitle' &&
+        !type.streamable
+      );
+    })
+    .slice(0, 64);
+  if (candidates.length < 2) return [];
+
+  const limit = pLimit(6);
+  const identified: IdentifiedFile[] = [];
+  await Promise.all(
+    candidates.map(({ file, index }) =>
+      limit(async () => {
+        try {
+          const head = await probeHeadBytes(nzb, file, pool, signal, index, heads);
+          if (!head) return;
+          const identity = await identifyRarVolume(head);
+          if (identity) identified.push({ index, identity });
+        } catch (err) {
+          logger.debug(
+            { hash: nzb.hash, index, err: (err as Error)?.message },
+            'rar identity probe failed'
+          );
+        }
+      })
+    )
+  );
+  if (identified.length < 1) return [];
+  const sets = groupByVolumeIdentity(identified);
+  if (sets.length) {
+    logger.info(
+      {
+        hash: nzb.hash,
+        sets: sets.length,
+        volumes: sets.reduce((n, s) => n + s.memberIndices.length, 0),
+      },
+      'recovered obfuscated RAR volume set'
+    );
+  }
+  return sets;
+}
+
 export interface OpenedJoined {
   stream: SeekableStream;
   filename: string;
   size: number;
 }
-
 /**
  * Open a raw numeric-split **media** post (`Movie.mkv.001..NNN`) as one
  * concatenated stream. Returns undefined when no numeric group is media, so
@@ -508,12 +742,24 @@ export async function openArchiveNzbVideo(
   // ---- cold path: inspect all archive sets --------------------------------
   // Numeric-split joins carry no per-volume names, so their kind comes from
   // the first chunk's magic. Probing only happens when such a group exists.
-  const extraSets = await numericSplitArchiveSets(nzb, pool, archiveOpts.signal);
+  // Heads collected here are reused by the archive parser, so each volume's
+  // leading article is fetched once during a cold open.
+  const heads = new Map<number, Buffer>();
+  // Direct callers may not have run name recovery; a released set with no
+  // name-grouped archive is exactly the obfuscated case PAR2 fixes.
+  if (!nzb.files.some((f) => f.filename && archiveKindOf(f.filename))) {
+    await recoverPar2Names(nzb, pool, archiveOpts.signal, heads);
+  }
+  const extraSets = [
+    ...(await numericSplitArchiveSets(nzb, pool, archiveOpts.signal, heads)),
+    ...(await identityRarArchiveSets(nzb, pool, archiveOpts.signal, heads)),
+  ];
   const sets = await inspectArchiveSets(fileRefs(nzb), opener, {
     password,
     concurrency: ARCHIVE_CONCURRENCY,
     parseConcurrency: ARCHIVE_CONCURRENCY,
     extraSets,
+    heads,
     signal: archiveOpts.signal,
   });
   const chosen = chooseEntry(sets);

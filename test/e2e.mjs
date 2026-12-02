@@ -124,12 +124,35 @@ const deadNzbXml = `<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www
 // Obfuscated post: the subject filename carries no useful extension; playback
 // must identify the Matroska magic in the first article and serve it as video.
 const obfNzbXml = `<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="a@b" date="1700000000" subject="[1/1] - &quot;a8f3c9d2e1&quot; yEnc (1/${nParts})"><groups><group>alt.binaries.test</group></groups><segments>${ids.map((id, i) => `<segment bytes="${PART}" number="${i + 1}">${id}</segment>`).join('')}</segments></file></nzb>`;
+
+// Minimal PAR2 FileDescription index naming the obfuscated file. Playback must
+// recover the descriptor name (or a player would only see the random stem).
+function par2DescPacket(name, payload) {
+  const rawName = Buffer.from(name + '\0', 'utf8');
+  const nameBuf = Buffer.alloc(Math.ceil(rawName.length / 4) * 4);
+  rawName.copy(nameBuf);
+  const body = Buffer.alloc(56 + nameBuf.length);
+  crypto.randomBytes(16).copy(body, 0);
+  crypto.createHash('md5').update(payload).digest().copy(body, 16);
+  crypto.createHash('md5').update(payload.subarray(0, 16 * 1024)).digest().copy(body, 32);
+  body.writeBigUInt64LE(BigInt(payload.length), 48);
+  nameBuf.copy(body, 56);
+  const packet = Buffer.alloc(64 + body.length);
+  Buffer.from('PAR2\x00PKT', 'latin1').copy(packet, 0);
+  packet.writeBigUInt64LE(BigInt(packet.length), 8);
+  Buffer.from('PAR 2.0\x00FileDesc', 'latin1').copy(packet, 48);
+  body.copy(packet, 64);
+  return packet;
+}
+const par2Bytes = par2DescPacket('Real.Movie.2024.mkv', data);
+articleRegistry.set('par2idx@test', () => articleFor(par2Bytes, 'Index.par2', 0, par2Bytes.length));
+const par2NzbXml = `<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="a@b" date="1700000000" subject="[1/1] - &quot;Index.par2&quot; yEnc (1/1)"><groups><group>alt.binaries.test</group></groups><segments><segment bytes="${par2Bytes.length}" number="1">par2idx@test</segment></segments></file><file poster="a@b" date="1700000000" subject="[1/1] - &quot;a8f3c9d2e1&quot; yEnc (1/${nParts})"><groups><group>alt.binaries.test</group></groups><segments>${ids.map((id, i) => `<segment bytes="${PART}" number="${i + 1}">${id}</segment>`).join('')}</segments></file></nzb>`;
 let nzbFetches = 0;
 let xFetches = 0;
 const nzbSrv = http.createServer((q, r) => {
   nzbFetches++;
-  if (!q.url.includes('dead') && !q.url.includes('obf') && !q.url.includes('split') && !q.url.includes('arc')) xFetches++;
-  const xml = q.url.includes('arcdead') ? bigDeadXml : q.url.includes('dead') ? deadNzbXml : q.url.includes('obf') ? obfNzbXml : q.url.includes('split') ? splitNzbXml : q.url.includes('arc') ? arcNzbXml : nzbXml;
+  if (q.url.endsWith('/x.nzb')) xFetches++;
+  const xml = q.url.includes('par2') ? par2NzbXml : q.url.includes('arcdead') ? bigDeadXml : q.url.includes('dead') ? deadNzbXml : q.url.includes('obf') ? obfNzbXml : q.url.includes('split') ? splitNzbXml : q.url.includes('arc') ? arcNzbXml : nzbXml;
   r.writeHead(200, { 'Content-Type': 'application/x-nzb' }).end(xml);
 });
 await new Promise((r) => nzbSrv.listen(11920, r));
@@ -184,6 +207,15 @@ check('obfuscated release plays via magic detection', obfPlay.status === 302 && 
 if (obfLoc) {
   const obf = Buffer.from(await (await fetch(base + obfLoc, { headers: { Range: 'bytes=0-9999' } })).arrayBuffer());
   check('obfuscated stream is byte-exact', obf.equals(data.subarray(0, 10000)));
+}
+// PAR2 FileDescription recovers the real name even though the article subject
+// and yEnc name are random.
+const par2Play = await fetch(`${base}/play?nzb=${encodeURIComponent('http://127.0.0.1:11920/par2.nzb')}&key=k`, { redirect: 'manual' });
+const par2Loc = par2Play.headers.get('location');
+check('PAR2 recovers obfuscated filename', par2Play.status === 302 && /Real\.Movie\.2024\.mkv$/.test(par2Loc ?? ''));
+if (par2Loc) {
+  const recovered = Buffer.from(await (await fetch(base + par2Loc)).arrayBuffer());
+  check('PAR2-recovered stream is byte-exact', recovered.equals(data));
 }
 // Numeric-split media: Movie.mkv.001..003 must play as one concatenated file.
 const splitPlay = await fetch(`${base}/play?nzb=${encodeURIComponent('http://127.0.0.1:11920/split.nzb')}&key=k`, { redirect: 'manual' });
