@@ -459,6 +459,37 @@ function serve(req: http.IncomingMessage, res: http.ServerResponse, s: Session) 
 
 const KEY = cfg.key;
 const PUB = path.resolve(env.PUBLIC_DIR ?? 'public');
+/** Built React (MUI) UI served additively; vanilla UI stays as fallback. */
+const REACT_DIST = path.resolve(env.PUBLIC_DIR_REACT ?? 'ui-dist');
+const REACT_INDEX = path.join(REACT_DIST, 'index.html');
+const reactAvailable = () => fs.existsSync(REACT_INDEX);
+
+const REACT_MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml',
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+  '.ico': 'image/x-icon', '.webp': 'image/webp', '.woff': 'font/woff', '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf', '.map': 'application/json; charset=utf-8',
+};
+
+/** Resolve `rel` inside `root`, rejecting traversal. Returns null when escaping. */
+function safeJoin(root: string, rel: string): string | null {
+  const out = path.resolve(root, '.' + rel.replace(/^\/+/, '/'));
+  if (out !== root && !out.startsWith(root + path.sep)) return null;
+  return out;
+}
+
+function serveStaticFile(res: http.ServerResponse, file: string): boolean {
+  let st: fs.Stats;
+  try { st = fs.statSync(file); } catch { return false; }
+  if (!st.isFile()) return false;
+  const type = REACT_MIME[path.extname(file).toLowerCase()] ?? 'application/octet-stream';
+  res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-cache' });
+  fs.createReadStream(file).pipe(res);
+  return true;
+}
+
 const json = (res: http.ServerResponse, code: number, body: unknown) =>
   res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(body));
 const info = (s: Session) => ({ hash: s.nzb.hash, filename: s.filename, size: s.size,
@@ -539,6 +570,21 @@ const server = http.createServer(async (req, res) => {
     if (p === '/' || p === '/index.html')
       return void res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
         .end(fs.readFileSync(path.join(PUB, 'index.html')));
+
+    // ---- React (MUI) UI, additive, never breaks the vanilla UI ----
+    if (reactAvailable()) {
+      // Built assets carry no secrets and are served before key checks.
+      if (p.startsWith('/assets/') || p === '/favicon.svg' || p === '/favicon.ico') {
+        const file = safeJoin(REACT_DIST, p);
+        if (file && serveStaticFile(res, file)) return;
+      }
+      // SPA shell at /app (+ key-prefixed /<key>/app). Keep vanilla at /.
+      const appPath = p === '/app' || p === '/app/' || p === '/app/index.html';
+      if (appPath)
+        return void res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
+          .end(fs.readFileSync(REACT_INDEX));
+    }
+
     if (!prefixed && url.searchParams.get('key') !== KEY) return void json(res, 401, { error: 'Access key required' });
 
     // ---- Stremio addon ----

@@ -9,12 +9,21 @@ RUN npm install --ignore-scripts \
 COPY src ./src
 RUN npx tsc && npm prune --omit=dev
 
+# Build the React (MUI) UI into /app/ui-dist for additive serving at /app.
+FROM node:22-bookworm-slim AS uibuild
+WORKDIR /ui
+COPY ui/package.json ui/package-lock.json ./
+RUN npm install --no-audit --no-fund
+COPY ui ./
+RUN npm run build
+
 FROM node:22-bookworm-slim
 WORKDIR /app
 ENV NODE_ENV=production DATA_DIR=/data PORT=8787
 RUN apt-get update && apt-get install -y --no-install-recommends 7zip && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
+COPY --from=uibuild /ui/dist ./ui-dist
 COPY public ./public
 COPY package.json ./
 RUN mkdir -p /data && chown node:node /data
