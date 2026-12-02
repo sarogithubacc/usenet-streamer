@@ -59,24 +59,86 @@ class HttpError extends Error {
   constructor(message: string, public status: number) { super(message); }
 }
 
-async function fetchNzb(nzbUrl: string): Promise<Buffer> {
-  let lastStatus = 0;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const res = await fetch(nzbUrl, {
-      signal: AbortSignal.timeout(30_000),
-      headers: { 'User-Agent': 'usenet-streamer/0.1', 'Accept': 'application/x-nzb, application/xml, text/xml, */*' },
-    });
-    if (res.ok) return Buffer.from(await res.arrayBuffer());
-    lastStatus = res.status;
-    if ((res.status === 429 || res.status >= 500) && attempt < 2) {
-      const retryAfter = Number(res.headers.get('retry-after'));
-      const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter, 10) * 1000 : 750 * (attempt + 1);
-      await new Promise((r) => setTimeout(r, waitMs));
-      continue;
-    }
-    throw new HttpError(`NZB fetch failed: ${res.status}`, res.status === 429 ? 503 : 502);
+// Indexers (notably nzb.life) rate-limit NZB downloads hard, and players often
+// request the same play URL several times (probe, restart, seek). Keep a small
+// memory cache plus a disk cache so replaying a release never re-hits the API.
+const NZB_CACHE_TTL_MS = 7 * 24 * 60 * 60_000;
+const nzbMemory = new Map<string, Buffer>();
+const nzbInFlight = new Map<string, Promise<Buffer>>();
+const nzbCachePath = (nzbUrl: string) =>
+  path.join(cacheDir, 'nzb', crypto.createHash('sha256').update(nzbUrl).digest('hex') + '.nzb');
+
+function rememberNzb(nzbUrl: string, buf: Buffer) {
+  nzbMemory.delete(nzbUrl);
+  nzbMemory.set(nzbUrl, buf);
+  while (nzbMemory.size > 32) nzbMemory.delete(nzbMemory.keys().next().value!);
+}
+
+async function cachedNzb(nzbUrl: string, allowStale: boolean): Promise<Buffer | undefined> {
+  const mem = nzbMemory.get(nzbUrl);
+  if (mem) return mem;
+  const p = nzbCachePath(nzbUrl);
+  try {
+    const st = await fs.promises.stat(p);
+    if (!allowStale && Date.now() - st.mtimeMs > NZB_CACHE_TTL_MS) return undefined;
+    const buf = await fs.promises.readFile(p);
+    rememberNzb(nzbUrl, buf);
+    return buf;
+  } catch {
+    return undefined;
   }
-  throw new HttpError(`NZB fetch failed: ${lastStatus}`, 503);
+}
+
+function fetchNzb(nzbUrl: string): Promise<Buffer> {
+  const running = nzbInFlight.get(nzbUrl);
+  if (running) return running;
+  const p = (async () => {
+    const cached = await cachedNzb(nzbUrl, false);
+    if (cached) return cached;
+    let lastStatus = 0;
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        const res = await fetch(nzbUrl, {
+          signal: AbortSignal.timeout(30_000),
+          headers: { 'User-Agent': 'usenet-streamer/0.1', 'Accept': 'application/x-nzb, application/xml, text/xml, */*' },
+        });
+        if (res.ok) {
+          const buf = Buffer.from(await res.arrayBuffer());
+          rememberNzb(nzbUrl, buf);
+          void fs.promises.mkdir(path.dirname(nzbCachePath(nzbUrl)), { recursive: true })
+            .then(() => fs.promises.writeFile(nzbCachePath(nzbUrl), buf))
+            .catch(() => {});
+          return buf;
+        }
+        lastStatus = res.status;
+        if ((res.status === 429 || res.status >= 500) && attempt < 3) {
+          const retryAfter = Number(res.headers.get('retry-after'));
+          const waitMs = Number.isFinite(retryAfter) && retryAfter > 0
+            ? Math.min(retryAfter, 10) * 1000
+            : 1000 * 2 ** attempt;
+          await new Promise((r) => setTimeout(r, waitMs));
+          continue;
+        }
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < 3) await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt));
+      }
+    }
+    // A stale copy is still far better than failing playback during a rate-limit.
+    const stale = await cachedNzb(nzbUrl, true);
+    if (stale) {
+      logger.warn({ url: nzbUrl, lastStatus, err: lastErr }, 'NZB fetch failed; using cached copy');
+      return stale;
+    }
+    if (lastStatus && !lastErr) {
+      throw new HttpError(`NZB fetch failed: ${lastStatus} (indexer rate limit, try again shortly)`, lastStatus === 429 ? 503 : 502);
+    }
+    throw new HttpError(`NZB fetch failed: ${(lastErr as Error)?.message ?? 'network error'}`, 503);
+  })();
+  nzbInFlight.set(nzbUrl, p);
+  return p.finally(() => nzbInFlight.delete(nzbUrl));
 }
 
 const pendingExtractions = new Map<string, Promise<Session>>();
@@ -110,12 +172,13 @@ async function addNzb(nzbUrl: string): Promise<Session> {
   // killing the whole stream, but fail once damage exceeds the policy caps.
   const fileIndex = nzb.files.indexOf(file);
   const holeMap = new HoleAccumulator();
+  let targetSize = 0;
   const holes: HoleHooks = {
     onHole: (info) => {
       if (info.segmentIndex !== undefined) holeMap.add(info.nzbFileIndex, info.segmentIndex);
       const verdict = classifyHoles(
         holeMap.runsForFiles(new Set([info.nzbFileIndex])),
-        stream.size() || undefined,
+        targetSize || undefined,
         1
       );
       return verdict === 'failed' ? 'fail' : 'pad';
@@ -131,6 +194,7 @@ async function addNzb(nzbUrl: string): Promise<Session> {
     { hooks: holes, fileIndex }
   );
   await stream.open();
+  targetSize = stream.size();
   const s: Session = { nzb, file, stream, filename: file.filename!, size: stream.size(), last: Date.now() };
   sessions.set(nzb.hash, s);
   logger.info({ hash: nzb.hash, file: s.filename, size: s.size }, 'session opened');

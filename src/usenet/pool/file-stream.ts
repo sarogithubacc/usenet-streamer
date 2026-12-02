@@ -162,12 +162,27 @@ export class FileStream implements SeekableStream {
 
     // Metadata-only: handles released immediately; the scalar fields stay
     // valid after release (see SharedSegment).
-    const firstShared = await this.pool.fetchSegmentShared(
-      segments[0],
-      this.nzbHash,
-      signal,
-      CommandPriority.High
-    );
+    let firstShared: Awaited<ReturnType<MultiProviderPool['fetchSegmentShared']>>;
+    try {
+      firstShared = await this.pool.fetchSegmentShared(
+        segments[0],
+        this.nzbHash,
+        signal,
+        CommandPriority.High
+      );
+    } catch (err) {
+      // A release whose first article is dead is still watchable: the total
+      // size lives in every segment's yEnc header. Probe forward, prove the
+      // part grid, and let the hole policy pad the missing head.
+      if (
+        this.holes &&
+        definitiveLossKind(err) !== undefined &&
+        (await this.openPastDeadHead(err, signal))
+      ) {
+        return;
+      }
+      throw err;
+    }
     const first = firstShared.data;
     firstShared.release();
     const firstBegin = first.byteRange?.[0] ?? 0;
@@ -239,6 +254,87 @@ export class FileStream implements SeekableStream {
       },
       'opened file stream'
     );
+  }
+
+  /**
+   * Fallback for a dead first article. yEnc stores the whole file's size in
+   * every part, so walk a few segments forward to find a live one, lock the
+   * uniform part grid from its measured range, and ask the hole policy to pad
+   * the leading misses. Returns false when the grid cannot be proven or the
+   * policy rejects the damage (caller rethrows the original error).
+   */
+  private async openPastDeadHead(
+    original: unknown,
+    signal?: AbortSignal
+  ): Promise<boolean> {
+    const holes = this.holes;
+    if (!holes) return false;
+    const segments = this.source.segments;
+    if (segments.length < 2) return false;
+    const missing: Array<{ index: number; kind: 'missing' | 'undecodable' }> = [
+      { index: 0, kind: definitiveLossKind(original) ?? 'missing' },
+    ];
+    const limit = Math.min(segments.length - 1, 16);
+    for (let index = 1; index <= limit; index++) {
+      let data: SegmentData;
+      try {
+        const h = await this.pool.fetchSegmentShared(
+          segments[index],
+          this.nzbHash,
+          signal,
+          CommandPriority.High
+        );
+        data = h.data;
+        h.release();
+      } catch (err) {
+        const kind = definitiveLossKind(err);
+        if (kind !== undefined) {
+          missing.push({ index, kind });
+          continue;
+        }
+        throw err;
+      }
+      const begin = data.byteRange?.[0] ?? 0;
+      const end = data.byteRange?.[1] ?? data.size;
+      const len = end - begin;
+      const fileSize = data.fileSize;
+      if (!fileSize || fileSize <= 0 || len <= 0) return false;
+      // Uniform part grid: only a measured non-first range that lands exactly
+      // on `index × len` proves the size of a segment we cannot fetch.
+      if (begin !== index * len) return false;
+      this.lockedPartSize = len;
+      if (this.memo) this.memo.partHint = len;
+      this.knownRanges.set(index, { begin, end });
+      for (const miss of missing) {
+        const bytes =
+          miss.index === segments.length - 1
+            ? Math.max(1, fileSize - len * miss.index)
+            : len;
+        const decision = holes.hooks.onHole({
+          nzbFileIndex: holes.fileIndex,
+          segmentIndex: miss.index,
+          targetOffset: miss.index * len,
+          bytes,
+          kind: miss.kind,
+        });
+        if (decision !== 'pad') return false;
+      }
+      this._size = fileSize;
+      this.sizeExact = true;
+      this.avgDecodedSize = Math.max(1, this._size / segments.length);
+      this.opened = true;
+      logger.warn(
+        {
+          nzbHash: this.nzbHash,
+          index,
+          missing: missing.map((m) => m.index),
+          size: this._size,
+        },
+        'file head unservable on all providers; padding missing segments'
+      );
+      return true;
+    }
+    return false;
   }
 
   /**

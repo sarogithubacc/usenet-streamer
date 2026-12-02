@@ -48,7 +48,14 @@ const nntp = net.createServer((sock) => {
 await new Promise((r) => nntp.listen(11919, r));
 
 const nzbXml = `<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="a@b" date="1700000000" subject="[1/1] - &quot;Show.S01E01.1080p.mkv&quot; yEnc (1/${nParts})"><groups><group>alt.binaries.test</group></groups><segments>${ids.map((id, i) => `<segment bytes="${PART}" number="${i + 1}">${id}</segment>`).join('')}</segments></file></nzb>`;
-const nzbSrv = http.createServer((q, r) => r.writeHead(200, { 'Content-Type': 'application/x-nzb' }).end(nzbXml));
+// Same file, but the first two articles are dead on every provider.
+const deadIds = ['dead0@test', 'dead1@test', ...ids.slice(2)];
+const deadNzbXml = `<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="a@b" date="1700000000" subject="[1/1] - &quot;Dead.Head.1080p.mkv&quot; yEnc (1/${nParts})"><groups><group>alt.binaries.test</group></groups><segments>${deadIds.map((id, i) => `<segment bytes="${PART}" number="${i + 1}">${id}</segment>`).join('')}</segments></file></nzb>`;
+let nzbFetches = 0;
+const nzbSrv = http.createServer((q, r) => {
+  nzbFetches++;
+  r.writeHead(200, { 'Content-Type': 'application/x-nzb' }).end(q.url.includes('dead') ? deadNzbXml : nzbXml);
+});
 await new Promise((r) => nzbSrv.listen(11920, r));
 
 Object.assign(process.env, { NNTP_HOST: '127.0.0.1', NNTP_PORT: '11919', NNTP_TLS: '0', NNTP_USER: 'u', NNTP_PASS: 'p', NNTP_CONNS: '4', PORT: '8788', CACHE_GB: '0', KEY: 'k', DATA_DIR: '/tmp/ms-data-' + Date.now() });
@@ -97,6 +104,18 @@ check('no key -> 401', (await fetch(`${base}/api/config`)).status === 401);
 const nzbB64 = Buffer.from(found[0].nzb).toString('base64url');
 const pl = await fetch(`${base}/k/play?n=${nzbB64}`, { redirect: 'manual' });
 check('addon-style /<key>/play?n= redirects', pl.status === 302 && pl.headers.get('location').startsWith('/k/stream/'));
+check('NZB cached: repeated play did not re-fetch', nzbFetches === 1);
+
+// Dead first two articles: playback must pad them and still serve byte-exact
+// data from the first live segment onwards.
+const deadPlay = await fetch(`${base}/play?nzb=${encodeURIComponent('http://127.0.0.1:11920/dead.nzb')}&key=k`, { redirect: 'manual' });
+const deadLoc = deadPlay.headers.get('location');
+check('dead-head play redirects', deadPlay.status === 302 && !!deadLoc);
+const deadFull = Buffer.from(await (await fetch(base + deadLoc)).arrayBuffer());
+const deadExpected = Buffer.concat([Buffer.alloc(2 * PART), data.subarray(2 * PART)]);
+check(`dead-head padded byte-exact (${deadFull.length} B)`, deadFull.length === FILE_SIZE && deadFull.equals(deadExpected));
+const deadTail = await fetch(base + deadLoc, { headers: { Range: `bytes=${FILE_SIZE - 2000}-${FILE_SIZE - 1}` } });
+check('dead-head tail range', deadTail.status === 206 && Buffer.from(await deadTail.arrayBuffer()).equals(data.subarray(FILE_SIZE - 2000)));
 console.log('NNTP BODY commands issued:', bodyCount);
 console.log(fails ? `${fails} FAILED` : 'ALL PASSED');
 process.exit(fails ? 1 : 0);
