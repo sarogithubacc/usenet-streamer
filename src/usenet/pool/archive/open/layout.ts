@@ -200,6 +200,8 @@ export async function rebuildArchiveStream(
     lazyHooks?: LazyResolveHooks;
     /** Hole (all-providers 430) pad-vs-fail hook for the final range stream. */
     onHole?: ArchiveStreamOptions['onHole'];
+    /** Persisted damage to zero-fill without provider failover. */
+    knownHole?: ArchiveStreamOptions['knownHole'];
     slotBank?: SlotBank;
   } = {}
 ): Promise<SeekableStream> {
@@ -210,6 +212,7 @@ export async function rebuildArchiveStream(
     windowBytes: opts.windowBytes,
     prefetchWindows: opts.prefetchWindows,
     onHole: opts.onHole,
+    knownHole: opts.knownHole,
     slotBank: opts.slotBank,
   };
   const outerVolumes: Volume[] = layout.memberIndices.map((index, i) => ({

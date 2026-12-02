@@ -2,23 +2,91 @@
 import net from 'node:net';
 import http from 'node:http';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import yenc from 'yencode';
 
 const FILE_SIZE = 2_345_678, PART = 200_000;
-const data = crypto.randomBytes(FILE_SIZE);
+const data = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), crypto.randomBytes(FILE_SIZE - 4)]);
 const nParts = Math.ceil(FILE_SIZE / PART);
 const ids = Array.from({ length: nParts }, (_, i) => `seg${i + 1}@test`);
 const crcHex = (b) => Buffer.from(yenc.crc32(b)).toString('hex');
 
-function article(i) {
-  const begin = i * PART, end = Math.min(FILE_SIZE, begin + PART), chunk = data.subarray(begin, end);
-  const head = `=ybegin part=${i + 1} total=${nParts} line=128 size=${FILE_SIZE} name=Show.S01E01.1080p.mkv\r\n=ypart begin=${begin + 1} end=${end}\r\n`;
+function articleFor(payload, name, i, partSize) {
+  const begin = i * partSize, end = Math.min(payload.length, begin + partSize), chunk = payload.subarray(begin, end);
+  const total = Math.ceil(payload.length / partSize);
+  const head = `=ybegin part=${i + 1} total=${total} line=128 size=${payload.length} name=${name}\r\n=ypart begin=${begin + 1} end=${end}\r\n`;
   const tail = `\r\n=yend size=${chunk.length} part=${i + 1} pcrc32=${crcHex(chunk)}\r\n`;
   let body = Buffer.concat([Buffer.from(head), Buffer.from(yenc.encode(chunk, 128)), Buffer.from(tail)]);
   // NNTP dot-stuffing
   const lines = body.toString('latin1').split('\r\n').map((l) => (l.startsWith('.') ? '.' + l : l));
   return Buffer.from(lines.join('\r\n') + '\r\n.\r\n', 'latin1');
 }
+
+const articleRegistry = new Map();
+ids.forEach((id, i) => articleRegistry.set(id, () => articleFor(data, 'Show.S01E01.1080p.mkv', i, PART)));
+
+// Raw numeric split of the same bytes: Movie.mkv.001..003, each its own post.
+const SPLIT_NAMES = ['Join.Test.mkv.001', 'Join.Test.mkv.002', 'Join.Test.mkv.003'];
+const splitSize = Math.ceil(FILE_SIZE / SPLIT_NAMES.length);
+const splitParts = SPLIT_NAMES.map((name, fi) => {
+  const payload = data.subarray(fi * splitSize, Math.min(FILE_SIZE, (fi + 1) * splitSize));
+  const n = Math.ceil(payload.length / PART);
+  const sids = Array.from({ length: n }, (_, i) => `sp${fi + 1}-${i + 1}@test`);
+  sids.forEach((id, i) => articleRegistry.set(id, () => articleFor(payload, name, i, PART)));
+  return { name, ids: sids };
+});
+const splitNzbXml = `<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">${splitParts.map((f) => `<file poster="a@b" date="1700000000" subject="[1/1] - &quot;${f.name}&quot; yEnc (1/${f.ids.length})"><groups><group>alt.binaries.test</group></groups><segments>${f.ids.map((id, i) => `<segment bytes="${PART}" number="${i + 1}">${id}</segment>`).join('')}</segments></file>`).join('')}</nzb>`;
+
+// Real 7z multi-volume archive built at test time (stored video, no password).
+const arcDir = fs.mkdtempSync('/tmp/ms-arc-');
+fs.writeFileSync(path.join(arcDir, 'Feature.mkv'), data);
+execFileSync('7zz', ['a', '-t7z', '-mx0', '-v800k', 'Arc.7z', 'Feature.mkv'], {
+  cwd: arcDir,
+  stdio: 'ignore',
+});
+const arcVolumes = fs
+  .readdirSync(arcDir)
+  .filter((n) => /^Arc\.7z\.\d+$/.test(n))
+  .sort();
+const arcParts = arcVolumes.map((name, fi) => {
+  const payload = fs.readFileSync(path.join(arcDir, name));
+  const n = Math.ceil(payload.length / PART);
+  const aids = Array.from({ length: n }, (_, i) => `arc${fi + 1}-${i + 1}@test`);
+  aids.forEach((id, i) => articleRegistry.set(id, () => articleFor(payload, name, i, PART)));
+  return { name, ids: aids, sizes: Array.from({ length: n }, (_, i) => Math.min(PART, payload.length - i * PART)) };
+});
+const arcNzbXml = `<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">${arcParts.map((f) => `<file poster="a@b" date="1700000000" subject="[1/1] - &quot;${f.name}&quot; yEnc (1/${f.ids.length})"><groups><group>alt.binaries.test</group></groups><segments>${f.ids.map((id, i) => `<segment bytes="${f.sizes[i]}" number="${i + 1}">${id}</segment>`).join('')}</segments></file>`).join('')}</nzb>`;
+
+// Large archive with one data article dead on every provider: playback must
+// pad the affected 1 MiB window, and a replay must reuse the persisted hole
+// map instead of asking providers again. Sized so one window is under the
+// 2%-of-file damage cap.
+const deadArcId = 'arcdead@test';
+let deadArcAttempts = 0;
+const BIG_SIZE = 64 * 1024 * 1024;
+const bigData = Buffer.alloc(BIG_SIZE, 0x5a);
+const bigDir = fs.mkdtempSync('/tmp/ms-bigarc-');
+fs.writeFileSync(path.join(bigDir, 'Feature.mkv'), bigData);
+execFileSync('7zz', ['a', '-t7z', '-mx0', '-v16m', 'Big.7z', 'Feature.mkv'], {
+  cwd: bigDir,
+  stdio: 'ignore',
+});
+const bigVolumes = fs
+  .readdirSync(bigDir)
+  .filter((n) => /^Big\.7z\.\d+$/.test(n))
+  .sort();
+const bigParts = bigVolumes.map((name, fi) => {
+  const payload = fs.readFileSync(path.join(bigDir, name));
+  const n = Math.ceil(payload.length / PART);
+  const bids = Array.from({ length: n }, (_, i) => `big${fi + 1}-${i + 1}@test`);
+  bids.forEach((id, i) => articleRegistry.set(id, () => articleFor(payload, name, i, PART)));
+  return { name, ids: bids, sizes: Array.from({ length: n }, (_, i) => Math.min(PART, payload.length - i * PART)) };
+});
+// A middle data part of volume 2 (headers live at the volume starts/ends).
+bigParts[1].ids[20] = deadArcId;
+const bigDeadXml = `<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">${bigParts.map((f) => `<file poster="a@b" date="1700000000" subject="[1/1] - &quot;${f.name}&quot; yEnc (1/${f.ids.length})"><groups><group>alt.binaries.test</group></groups><segments>${f.ids.map((id, i) => `<segment bytes="${f.sizes[i]}" number="${i + 1}">${id}</segment>`).join('')}</segments></file>`).join('')}</nzb>`;
 
 let bodyCount = 0;
 const nntp = net.createServer((sock) => {
@@ -35,10 +103,12 @@ const nntp = net.createServer((sock) => {
       else if (cmd === 'CAPABILITIES') sock.write('101 caps\r\nVERSION 2\r\nREADER\r\n.\r\n');
       else if (cmd === 'DATE') sock.write('111 20261201000000\r\n');
       else if (cmd === 'BODY' || cmd === 'STAT') {
-        const idx = ids.indexOf(arg.replace(/[<>]/g, ''));
-        if (idx < 0) sock.write('430 no such article\r\n');
-        else if (cmd === 'STAT') sock.write(`223 0 <${ids[idx]}>\r\n`);
-        else { bodyCount++; sock.write(`222 0 <${ids[idx]}>\r\n`); sock.write(article(idx)); }
+        const id = arg.replace(/[<>]/g, '');
+        if (id === deadArcId && cmd === 'BODY') deadArcAttempts++;
+        const article = articleRegistry.get(id);
+        if (!article) sock.write('430 no such article\r\n');
+        else if (cmd === 'STAT') sock.write(`223 0 <${id}>\r\n`);
+        else { bodyCount++; sock.write(`222 0 <${id}>\r\n`); sock.write(article()); }
       } else if (cmd === 'QUIT') { sock.write('205 bye\r\n'); sock.end(); }
       else sock.write('500 unknown\r\n');
     }
@@ -51,10 +121,16 @@ const nzbXml = `<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.new
 // Same file, but the first two articles are dead on every provider.
 const deadIds = ['dead0@test', 'dead1@test', ...ids.slice(2)];
 const deadNzbXml = `<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="a@b" date="1700000000" subject="[1/1] - &quot;Dead.Head.1080p.mkv&quot; yEnc (1/${nParts})"><groups><group>alt.binaries.test</group></groups><segments>${deadIds.map((id, i) => `<segment bytes="${PART}" number="${i + 1}">${id}</segment>`).join('')}</segments></file></nzb>`;
+// Obfuscated post: the subject filename carries no useful extension; playback
+// must identify the Matroska magic in the first article and serve it as video.
+const obfNzbXml = `<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="a@b" date="1700000000" subject="[1/1] - &quot;a8f3c9d2e1&quot; yEnc (1/${nParts})"><groups><group>alt.binaries.test</group></groups><segments>${ids.map((id, i) => `<segment bytes="${PART}" number="${i + 1}">${id}</segment>`).join('')}</segments></file></nzb>`;
 let nzbFetches = 0;
+let xFetches = 0;
 const nzbSrv = http.createServer((q, r) => {
   nzbFetches++;
-  r.writeHead(200, { 'Content-Type': 'application/x-nzb' }).end(q.url.includes('dead') ? deadNzbXml : nzbXml);
+  if (!q.url.includes('dead') && !q.url.includes('obf') && !q.url.includes('split') && !q.url.includes('arc')) xFetches++;
+  const xml = q.url.includes('arcdead') ? bigDeadXml : q.url.includes('dead') ? deadNzbXml : q.url.includes('obf') ? obfNzbXml : q.url.includes('split') ? splitNzbXml : q.url.includes('arc') ? arcNzbXml : nzbXml;
+  r.writeHead(200, { 'Content-Type': 'application/x-nzb' }).end(xml);
 });
 await new Promise((r) => nzbSrv.listen(11920, r));
 
@@ -101,21 +177,108 @@ check('provider test (fake NNTP)', (await post('/api/test', { kind: 'provider', 
 const man = await (await fetch(`${base}/k/manifest.json`)).json();
 check('stremio manifest at /<key>/manifest.json', man.resources[0] === 'stream' && man.idPrefixes[0] === 'tt');
 check('no key -> 401', (await fetch(`${base}/api/config`)).status === 401);
+// Obfuscated release: no recognizable extension, magic-based detection.
+const obfPlay = await fetch(`${base}/play?nzb=${encodeURIComponent('http://127.0.0.1:11920/obf.nzb')}&key=k`, { redirect: 'manual' });
+const obfLoc = obfPlay.headers.get('location');
+check('obfuscated release plays via magic detection', obfPlay.status === 302 && /\.mkv$/.test(obfLoc ?? ''));
+if (obfLoc) {
+  const obf = Buffer.from(await (await fetch(base + obfLoc, { headers: { Range: 'bytes=0-9999' } })).arrayBuffer());
+  check('obfuscated stream is byte-exact', obf.equals(data.subarray(0, 10000)));
+}
+// Numeric-split media: Movie.mkv.001..003 must play as one concatenated file.
+const splitPlay = await fetch(`${base}/play?nzb=${encodeURIComponent('http://127.0.0.1:11920/split.nzb')}&key=k`, { redirect: 'manual' });
+const splitLoc = splitPlay.headers.get('location');
+check('numeric-split media joins', splitPlay.status === 302 && /Join\.Test\.mkv$/.test(splitLoc ?? ''));
+if (splitLoc) {
+  const joined = Buffer.from(await (await fetch(base + splitLoc)).arrayBuffer());
+  check(`numeric-split stream is byte-exact (${joined.length} B)`, joined.equals(data));
+}
+// Multi-volume 7z: inspect headers, map the stored inner video, stream by
+// random access (no extraction).
+const arcPlay = await fetch(`${base}/play?nzb=${encodeURIComponent('http://127.0.0.1:11920/arc.nzb')}&key=k`, { redirect: 'manual' });
+const arcLoc = arcPlay.headers.get('location');
+check('7z multi-volume archive opens', arcPlay.status === 302 && /Feature\.mkv$/.test(arcLoc ?? ''));
+if (arcLoc) {
+  const fromArc = Buffer.from(await (await fetch(base + arcLoc)).arrayBuffer());
+  check(`7z inner stream is byte-exact (${fromArc.length} B)`, fromArc.equals(data));
+  const mid = await fetch(base + arcLoc, { headers: { Range: `bytes=${PART - 10}-${PART + 5000}` } });
+  check('7z inner mid-range byte-exact', mid.status === 206 && Buffer.from(await mid.arrayBuffer()).equals(data.subarray(PART - 10, PART + 5001)));
+
+  // Drop the warm session: reopening must rebuild from the persisted layout
+  // (no archive header re-parse) and still serve byte-exact data.
+  const arcHash = /\/stream\/([0-9a-f]+)\//.exec(arcLoc)?.[1];
+  const closed = await (await fetch(`${base}/api/sessions/close?key=k`, { method: 'POST', body: JSON.stringify({ hash: arcHash }) })).json();
+  check('archive session closed for replay', closed.closed === 1);
+  const replay = await fetch(`${base}/play?nzb=${encodeURIComponent('http://127.0.0.1:11920/arc.nzb')}&key=k`, { redirect: 'manual' });
+  const replayLoc = replay.headers.get('location');
+  const live = await (await fetch(`${base}/api/sessions?key=k`)).json();
+  check('archive replay used cached layout', replay.status === 302 && live.find((x) => x.hash === arcHash)?.cachedLayout === true);
+  if (replayLoc) {
+    const replayBytes = Buffer.from(await (await fetch(base + replayLoc)).arrayBuffer());
+    check('archive replay byte-exact', replayBytes.equals(data));
+  }
+}
+// Damaged archive: the dead data article pads exactly one 1 MiB window; the
+// rest stays byte-exact, and the replay pre-pads from the persisted hole map
+// without another provider attempt.
+const W0 = 128 * 1024, W = 1 << 20;
+const deadArcPlay = await fetch(`${base}/play?nzb=${encodeURIComponent('http://127.0.0.1:11920/arcdead.nzb')}&key=k`, { redirect: 'manual' });
+const deadArcLoc = deadArcPlay.headers.get('location');
+check('damaged archive opens', deadArcPlay.status === 302 && !!deadArcLoc);
+if (deadArcLoc) {
+  const got = Buffer.from(await (await fetch(base + deadArcLoc)).arrayBuffer());
+  check('damaged archive keeps total length', got.length === BIG_SIZE);
+  let firstDiff = -1, lastDiff = -1, diffs = 0, onlyZeros = true;
+  for (let i = 0; i < BIG_SIZE; i++) {
+    if (got[i] === bigData[i]) continue;
+    if (got[i] !== 0) onlyZeros = false;
+    if (firstDiff < 0) firstDiff = i;
+    lastDiff = i;
+    diffs++;
+  }
+  check('damaged archive pads exactly one window', diffs === W && onlyZeros);
+  check('padded window is window-aligned', firstDiff >= W0 && (firstDiff - W0) % W === 0);
+  if (firstDiff >= 0) {
+    check('damaged archive head byte-exact', got.subarray(0, firstDiff).equals(bigData.subarray(0, firstDiff)));
+    check('damaged archive tail byte-exact', lastDiff + 1 >= BIG_SIZE || got.subarray(lastDiff + 1).equals(bigData.subarray(lastDiff + 1)));
+  }
+  check('damaged archive attempted the dead article', deadArcAttempts > 0);
+
+  const deadArcHash = /\/stream\/([0-9a-f]+)\//.exec(deadArcLoc)?.[1];
+  await fetch(`${base}/api/sessions/close?key=k`, { method: 'POST', body: JSON.stringify({ hash: deadArcHash }) });
+  deadArcAttempts = 0;
+  const replay = await fetch(`${base}/play?nzb=${encodeURIComponent('http://127.0.0.1:11920/arcdead.nzb')}&key=k`, { redirect: 'manual' });
+  const replayLoc = replay.headers.get('location');
+  if (replayLoc && firstDiff >= 0) {
+    // Prime window at the same file offset is fully inside the persisted hole,
+    // so it must be served as zeros with no provider attempt.
+    const pre = await fetch(base + replayLoc, { headers: { Range: `bytes=${firstDiff}-${firstDiff + W0 - 1}` } });
+    const pad = Buffer.from(await pre.arrayBuffer());
+    check('damaged archive replay pre-pads from hole map', pre.status === 206 && pad.length === W0 && pad.every((b) => b === 0));
+    check('damaged archive replay made no provider attempt', deadArcAttempts === 0);
+  }
+}
+fs.rmSync(arcDir, { recursive: true, force: true });
+fs.rmSync(bigDir, { recursive: true, force: true });
 const nzbB64 = Buffer.from(found[0].nzb).toString('base64url');
 const pl = await fetch(`${base}/k/play?n=${nzbB64}`, { redirect: 'manual' });
 check('addon-style /<key>/play?n= redirects', pl.status === 302 && pl.headers.get('location').startsWith('/k/stream/'));
-check('NZB cached: repeated play did not re-fetch', nzbFetches === 1);
+check('NZB cached: repeated play did not re-fetch', xFetches === 1);
 
-// Dead first two articles: playback must pad them and still serve byte-exact
-// data from the first live segment onwards.
-const deadPlay = await fetch(`${base}/play?nzb=${encodeURIComponent('http://127.0.0.1:11920/dead.nzb')}&key=k`, { redirect: 'manual' });
-const deadLoc = deadPlay.headers.get('location');
-check('dead-head play redirects', deadPlay.status === 302 && !!deadLoc);
-const deadFull = Buffer.from(await (await fetch(base + deadLoc)).arrayBuffer());
-const deadExpected = Buffer.concat([Buffer.alloc(2 * PART), data.subarray(2 * PART)]);
-check(`dead-head padded byte-exact (${deadFull.length} B)`, deadFull.length === FILE_SIZE && deadFull.equals(deadExpected));
-const deadTail = await fetch(base + deadLoc, { headers: { Range: `bytes=${FILE_SIZE - 2000}-${FILE_SIZE - 1}` } });
-check('dead-head tail range', deadTail.status === 206 && Buffer.from(await deadTail.arrayBuffer()).equals(data.subarray(FILE_SIZE - 2000)));
+// Dead first articles: the release must fail fast, be blocklisted, and /play
+// must fall over to the next candidate in the same play token.
+const deadUrl = 'http://127.0.0.1:11920/dead.nzb';
+const goodUrl = 'http://127.0.0.1:11920/x.nzb';
+const token = Buffer.from(JSON.stringify({ u: [deadUrl, goodUrl] })).toString('base64url');
+const fb = await fetch(`${base}/play?n=${token}&key=k`, { redirect: 'manual' });
+const fbLoc = fb.headers.get('location');
+check('dead release fails over to next candidate', fb.status === 302 && !!fbLoc);
+if (fbLoc) {
+  const got = Buffer.from(await (await fetch(base + fbLoc, { headers: { Range: 'bytes=0-999' } })).arrayBuffer());
+  check('failover stream is byte-exact', got.equals(data.subarray(0, 1000)));
+}
+const directDead = await fetch(`${base}/play?nzb=${encodeURIComponent(deadUrl)}&key=k`, { redirect: 'manual' });
+check('blocklisted release is refused without re-opening', directDead.status === 422);
 console.log('NNTP BODY commands issued:', bodyCount);
 console.log(fails ? `${fails} FAILED` : 'ALL PASSED');
 process.exit(fails ? 1 : 0);

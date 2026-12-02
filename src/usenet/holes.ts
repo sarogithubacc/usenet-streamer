@@ -300,6 +300,37 @@ export class HoleByteMap {
     return this.runs.find((r) => offset >= r.start && offset < r.end);
   }
 
+  /** Whether every byte of `[start, start + bytes)` is a confirmed hole. */
+  covers(start: number, bytes: number): boolean {
+    if (bytes <= 0) return false;
+    const end = start + bytes;
+    return this.runs.some((r) => r.start <= start && r.end >= end);
+  }
+
+  /** Compact `[start, end)` rows for persistence. */
+  serialize(): number[][] {
+    return this.runs.map((r) => [r.start, r.end]);
+  }
+
+  /** Restore persisted rows; malformed runs are ignored. */
+  load(raw: unknown): void {
+    if (!Array.isArray(raw)) return;
+    for (const row of raw) {
+      if (!Array.isArray(row) || row.length < 2) continue;
+      const [start, end] = row;
+      if (
+        typeof start === 'number' &&
+        typeof end === 'number' &&
+        Number.isInteger(start) &&
+        Number.isInteger(end) &&
+        start >= 0 &&
+        end > start
+      ) {
+        this.add(start, end - start);
+      }
+    }
+  }
+
   /**
    * The next run boundary strictly greater than `offset` (a run start or end),
    * or undefined when none remain. Used to split a served chunk at hole edges.

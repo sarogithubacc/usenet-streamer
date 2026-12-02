@@ -14,8 +14,29 @@ import { SegmentCache } from './usenet/pool/segment-cache.js';
 import { StatsAccumulator } from './usenet/stats/accumulator.js';
 import { FileStream } from './usenet/pool/file-stream.js';
 import { parseNzb } from './usenet/nzb/parse.js';
-import { HoleAccumulator, classifyHoles, type HoleHooks } from './usenet/holes.js';
-import { openArchiveNzbVideo, isArchiveNzb, pickVideoFile } from './usenet/pool/archive-adapter.js';
+import {
+  HoleAccumulator, HoleByteMap, MatroskaVoidPlan, classifyHoles,
+  deserializeHoles,
+  MAX_PAD_FILE_BYTES_RATIO, MAX_PAD_RUN_BYTES, MAX_PAD_TOTAL_BYTES,
+  type HoleHooks,
+} from './usenet/holes.js';
+import {
+  openArchiveNzbVideo,
+  isArchiveNzb,
+  pickVideoFile,
+  hasArchiveContent,
+  looksLikeSample,
+  detectPlainMedia,
+  openJoinedMediaNzb,
+} from './usenet/pool/archive-adapter.js';
+import { extensionForFormat } from './usenet/pool/file-type.js';
+import { wrapMatroskaHoleFill } from './usenet/ebml/hole-fill-transform.js';
+import { definitiveLossKind } from './usenet/nntp/errors.js';
+import { NotStreamableError, ArchiveEncryptedError, ArchiveBadPasswordError } from './usenet/pool/archive/errors.js';
+import { NzbScanError } from './usenet/nzb/scan.js';
+import {
+  isBlockedUrl, markBlockedUrl, loadHoles, queueHoleSave, clearBlocklist,
+} from './release-store.js';
 import type { SeekableStream } from './usenet/pool/file-stream.js';
 import type { Nzb, NzbFile } from './usenet/nzb/model.js';
 
@@ -46,13 +67,27 @@ function getPool(): MultiProviderPool {
 }
 function resetPool() { pool?.close(); pool = undefined; sessions.clear(); }
 
-const VIDEO_RE = /\.(mkv|mp4|m4v|avi|ts|webm)$/i;
 const MIME: Record<string, string> = {
-  mkv: 'video/x-matroska', mp4: 'video/mp4', m4v: 'video/mp4',
-  avi: 'video/x-msvideo', ts: 'video/mp2t', webm: 'video/webm',
+  mkv: 'video/x-matroska', mka: 'audio/x-matroska', mp4: 'video/mp4', m4v: 'video/mp4',
+  avi: 'video/x-msvideo', ts: 'video/mp2t', m2ts: 'video/mp2t', webm: 'video/webm',
+  mov: 'video/quicktime', wmv: 'video/x-ms-wmv', mpg: 'video/mpeg', mpeg: 'video/mpeg',
+  mp3: 'audio/mpeg', flac: 'audio/flac', m4a: 'audio/mp4',
 };
 
-interface Session { nzb: Nzb; file: NzbFile; stream: SeekableStream; filename: string; size: number; last: number }
+interface Session {
+  nzb: Nzb;
+  file: NzbFile;
+  stream: SeekableStream;
+  filename: string;
+  size: number;
+  last: number;
+  nzbUrl: string;
+  holeBytes: HoleByteMap;
+  voidPlan: MatroskaVoidPlan;
+  matroska: boolean;
+  /** Archive sessions only: rebuilt from the persisted inspect layout. */
+  cachedLayout?: boolean;
+}
 const sessions = new Map<string, Session>();
 
 class HttpError extends Error {
@@ -143,47 +178,179 @@ function fetchNzb(nzbUrl: string): Promise<Buffer> {
 
 const pendingExtractions = new Map<string, Promise<Session>>();
 
+// Parsing a multi-MB NZB on every play is wasteful; the raw bytes are cached
+// and so is the parsed model (bounded, TTL'd).
+const PARSE_CACHE_TTL_MS = 7 * 24 * 60 * 60_000;
+const parsedMemory = new Map<string, { nzb: Nzb; at: number }>();
+async function parseNzbCached(nzbUrl: string): Promise<Nzb> {
+  const hit = parsedMemory.get(nzbUrl);
+  if (hit && Date.now() - hit.at < PARSE_CACHE_TTL_MS) {
+    parsedMemory.delete(nzbUrl);
+    parsedMemory.set(nzbUrl, hit);
+    return hit.nzb;
+  }
+  const nzb = await parseNzb(await fetchNzb(nzbUrl));
+  parsedMemory.set(nzbUrl, { nzb, at: Date.now() });
+  while (parsedMemory.size > 32) parsedMemory.delete(parsedMemory.keys().next().value!);
+  return nzb;
+}
+
+/** Definitive release-level failure (as opposed to a transient network error). */
+function isReleaseFailure(err: unknown): boolean {
+  if (definitiveLossKind(err) !== undefined) return true;
+  return (
+    err instanceof NotStreamableError ||
+    err instanceof NzbScanError ||
+    err instanceof ArchiveEncryptedError ||
+    err instanceof ArchiveBadPasswordError ||
+    (err instanceof HttpError && err.status === 422)
+  );
+}
+
+function isMatroska(name: string): boolean {
+  return /\.(mkv|mka|webm)$/i.test(name);
+}
+
+/** Archive hole policy: window-byte space, with AIOStreams-style caps. */
+function archiveHolePolicy(
+  holeBytes: HoleByteMap,
+  size: () => number,
+  onFail?: () => void
+) {
+  let runBytes = 0;
+  let runEnd = -1;
+  let total = 0;
+  return (info: { windowOffset: number; windowLength: number; kind: 'missing' | 'undecodable' }): 'pad' | 'fail' => {
+    total += info.windowLength;
+    const target = size();
+    const over =
+      (target > 0 && total > MAX_PAD_FILE_BYTES_RATIO * target) ||
+      total > MAX_PAD_TOTAL_BYTES;
+    runBytes = info.windowOffset === runEnd ? runBytes + info.windowLength : info.windowLength;
+    runEnd = info.windowOffset + info.windowLength;
+    if (over || runBytes > MAX_PAD_RUN_BYTES) {
+      onFail?.();
+      return 'fail';
+    }
+    holeBytes.add(info.windowOffset, info.windowLength);
+    return 'pad';
+  };
+}
+
 async function addNzb(nzbUrl: string): Promise<Session> {
   if (!/^https?:\/\//i.test(nzbUrl)) throw new HttpError('NZB link must start with http:// or https://', 400);
-  const nzb = await parseNzb(await fetchNzb(nzbUrl));
+  const nzb = await parseNzbCached(nzbUrl);
   const existing = sessions.get(nzb.hash);
   if (existing) { existing.last = Date.now(); return existing; }
   const pending = pendingExtractions.get(nzb.hash);
   if (pending) return pending;
 
-  const file = pickVideoFile(nzb);
+  const holeBytes = new HoleByteMap();
+  const voidPlan = new MatroskaVoidPlan();
+  const archiveContent = hasArchiveContent(nzb);
+  let file = pickVideoFile(nzb);
+  let filenameOverride: string | undefined;
+  // A tiny/sample plain file next to an archive (extras, proof clips) must not
+  // shadow the feature that lives inside the archive.
+  if (
+    file &&
+    archiveContent &&
+    (looksLikeSample(file.filename!) || file.encodedSize < 20 * 2 ** 20)
+  ) {
+    file = undefined;
+  }
+  // Obfuscated posts carry random names; the container magic decides.
+  if (!file && !isArchiveNzb(nzb)) {
+    const detected = await detectPlainMedia(nzb, getPool());
+    if (detected) {
+      file = detected.file;
+      const ext = extensionForFormat(detected.type.format);
+      if (ext && !new RegExp(`\\.${ext}$`, 'i').test(file.filename ?? '')) {
+        filenameOverride = `${file.filename || 'video'}.${ext}`;
+      }
+    }
+  }
+  if (!file && archiveContent) {
+    // Numeric splits of a video (Movie.mkv.001...) are one concatenated file,
+    // not an archive; the first chunk's magic disambiguates.
+    const joined = await openJoinedMediaNzb(nzb, getPool(), options, undefined, holeBytes);
+    if (joined) {
+      const s: Session = {
+        nzb, file: nzb.files[0], stream: joined.stream,
+        filename: joined.filename, size: joined.size, last: Date.now(), nzbUrl,
+        holeBytes, voidPlan, matroska: isMatroska(joined.filename),
+      };
+      sessions.set(nzb.hash, s);
+      logger.info(
+        { hash: nzb.hash, file: s.filename, size: s.size },
+        'joined numeric-split session opened'
+      );
+      return s;
+    }
+  }
   if (!file) {
-    if (isArchiveNzb(nzb)) {
+    if (archiveContent) {
       const p = (async () => {
-        const opened = await openArchiveNzbVideo(nzb, getPool(), options);
-        const f = nzb.files[0];
-        const s: Session = { nzb, file: f, stream: opened.stream, filename: opened.filename, size: opened.stream.size(), last: Date.now() };
+        let archiveSize = 0;
+        const opened = await openArchiveNzbVideo(nzb, getPool(), options, {
+          onHole: archiveHolePolicy(holeBytes, () => archiveSize, () => {
+            markBlockedUrl(nzbUrl, 'archive damage exceeds pad caps');
+          }),
+          holeBytes,
+        });
+        archiveSize = opened.size;
+        const s: Session = {
+          nzb, file: nzb.files[0], stream: opened.stream,
+          filename: opened.filename, size: opened.size, last: Date.now(), nzbUrl,
+          holeBytes, voidPlan, matroska: isMatroska(opened.filename),
+          cachedLayout: opened.cached,
+        };
         sessions.set(nzb.hash, s);
-        logger.info({ hash: nzb.hash, file: s.filename, size: s.size }, 'archive session opened');
+        logger.info(
+          { hash: nzb.hash, file: s.filename, size: s.size, cachedLayout: opened.cached },
+          'archive session opened'
+        );
         return s;
       })();
       pendingExtractions.set(nzb.hash, p);
       try { return await p; } finally { pendingExtractions.delete(nzb.hash); }
     }
     const names = nzb.files.map((f) => f.filename ?? f.subject).slice(0, 5).join(', ');
-    throw new HttpError(`No plain video file in NZB (RAR/obfuscated not supported yet). Files: ${names}`, 422);
+    throw new HttpError(`No streamable video or supported archive in NZB. Files: ${names}`, 422);
   }
+
   // Survive isolated dead articles: zero-fill small confirmed holes instead of
   // killing the whole stream, but fail once damage exceeds the policy caps.
+  // The first article contains the container header, so pad never helps there:
+  // fail fast and let /play try the next candidate release.
   const fileIndex = nzb.files.indexOf(file);
+  const targetKey = `f:${fileIndex}`;
   const holeMap = new HoleAccumulator();
+  holeMap.load(deserializeHoles(await loadHoles(nzb.hash, targetKey)));
   let targetSize = 0;
+  const segBytes = Math.max(1, Math.round(file.encodedSize / Math.max(1, file.segments.length)));
   const holes: HoleHooks = {
     onHole: (info) => {
-      if (info.segmentIndex !== undefined) holeMap.add(info.nzbFileIndex, info.segmentIndex);
+      if (info.segmentIndex === undefined) return 'pad';
+      if (info.segmentIndex === 0) return 'fail';
+      holeMap.add(info.nzbFileIndex, info.segmentIndex);
       const verdict = classifyHoles(
         holeMap.runsForFiles(new Set([info.nzbFileIndex])),
         targetSize || undefined,
-        1
+        segBytes
       );
-      return verdict === 'failed' ? 'fail' : 'pad';
+      if (verdict === 'failed') {
+        markBlockedUrl(nzbUrl, 'damage exceeds pad caps');
+        return 'fail';
+      }
+      if (info.targetOffset !== undefined) holeBytes.add(info.targetOffset, info.bytes);
+      queueHoleSave(nzb.hash, targetKey, holeMap.runsForFiles(new Set([info.nzbFileIndex])));
+      return 'pad';
     },
-    knownHoles: (i) => holeMap.indicesForFile(i),
+    knownHoles: (i) => {
+      const set = holeMap.indicesForFile(i);
+      return set.size > 0 ? set : undefined;
+    },
   };
   const stream = new FileStream(
     getPool(),
@@ -195,7 +362,11 @@ async function addNzb(nzbUrl: string): Promise<Session> {
   );
   await stream.open();
   targetSize = stream.size();
-  const s: Session = { nzb, file, stream, filename: file.filename!, size: stream.size(), last: Date.now() };
+  const filename = filenameOverride ?? file.filename!;
+  const s: Session = {
+    nzb, file, stream, filename, size: stream.size(), last: Date.now(), nzbUrl,
+    holeBytes, voidPlan, matroska: isMatroska(filename),
+  };
   sessions.set(nzb.hash, s);
   logger.info({ hash: nzb.hash, file: s.filename, size: s.size }, 'session opened');
   return s;
@@ -227,8 +398,21 @@ function serve(req: http.IncomingMessage, res: http.ServerResponse, s: Session) 
 
   const ac = new AbortController();
   res.on('close', () => ac.abort());
-  const rs = s.stream.createReadStream({ start, end }, ac.signal);
-  rs.on('error', (err) => { logger.warn({ err }, 'read stream error'); res.destroy(); });
+  let rs = s.stream.createReadStream({ start, end }, ac.signal);
+  if (s.matroska) {
+    rs = wrapMatroskaHoleFill(rs, {
+      startOffset: start,
+      fileSize: size,
+      holes: s.holeBytes,
+      plan: s.voidPlan,
+      nzbHash: s.nzb.hash,
+    });
+  }
+  rs.on('error', (err) => {
+    logger.warn({ err }, 'read stream error');
+    if (isReleaseFailure(err)) markBlockedUrl(s.nzbUrl, `${(err as Error)?.name}: ${(err as Error)?.message}`);
+    res.destroy();
+  });
   rs.pipe(res);
   s.last = Date.now();
 }
@@ -238,7 +422,31 @@ const PUB = path.resolve(env.PUBLIC_DIR ?? 'public');
 const json = (res: http.ServerResponse, code: number, body: unknown) =>
   res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(body));
 const info = (s: Session) => ({ hash: s.nzb.hash, filename: s.filename, size: s.size,
-  url: `/stream/${s.nzb.hash}/${encodeURIComponent(s.filename)}` });
+  cachedLayout: s.cachedLayout, url: `/stream/${s.nzb.hash}/${encodeURIComponent(s.filename)}` });
+
+/** A play token carries the selected release plus fallbacks, in order. */
+function playToken(nzbUrls: string[]): string {
+  return Buffer.from(JSON.stringify({ u: nzbUrls })).toString('base64url');
+}
+function playCandidates(n: string | null, direct: string | null): string[] {
+  const out: string[] = [];
+  if (n) {
+    try {
+      const decoded = Buffer.from(n, 'base64url').toString();
+      const parsed = JSON.parse(decoded);
+      if (parsed && Array.isArray(parsed.u)) {
+        for (const u of parsed.u) if (typeof u === 'string' && /^https?:\/\//i.test(u)) out.push(u);
+      } else if (typeof parsed === 'string') {
+        out.push(parsed);
+      }
+    } catch {
+      const legacy = Buffer.from(n, 'base64url').toString();
+      if (/^https?:\/\//i.test(legacy)) out.push(legacy);
+    }
+  }
+  if (direct) out.push(direct);
+  return [...new Set(out)].filter(Boolean);
+}
 const readJson = (req: http.IncomingMessage) => new Promise<any>((ok, no) => {
   let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => { try { ok(JSON.parse(b || '{}')); } catch (e) { no(e); } });
 });
@@ -307,11 +515,17 @@ const server = http.createServer(async (req, res) => {
         .sort((a, b) => resOf(b.title) - resOf(a.title) || b.size - a.size)
         .slice(0, cfg.settings.maxResults);
       const base = origin(req);
-      return json(res, 200, { streams: hits.map((h) => {
+      // Blocklisted (proven unplayable) releases are not offered again.
+      const visible = hits.filter((h) => !isBlockedUrl(h.nzb));
+      return json(res, 200, { streams: visible.map((h, i) => {
         const r = resOf(h.title);
+        // The token carries this release first, then a few nearby alternatives,
+        // so a dead/invalid release fails over inside /play instead of ending
+        // playback. Cached NZBs make the first attempt cheap.
+        const candidates = visible.slice(i, i + 5).map((x) => x.nzb);
         return { name: `Usenet Streaming${r ? '\n' + r + 'p' : ''}`,
           title: `${h.title}\n${(h.size / 2 ** 30).toFixed(2)} GB  ${h.indexer}`,
-          url: `${base}/${KEY}/play?n=${Buffer.from(h.nzb).toString('base64url')}`,
+          url: `${base}/${KEY}/play?n=${playToken(candidates)}`,
           behaviorHints: { notWebReady: true, bingeGroup: `mystreamer-${r}` } };
       }) });
     }
@@ -360,12 +574,47 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, hits);
     }
     if (p === '/api/sessions') return json(res, 200, [...sessions.values()].sort((a, b) => b.last - a.last).map(info));
+    if (p === '/api/sessions/close' && req.method === 'POST') {
+      const body = await readJson(req).catch(() => ({}));
+      const hash = typeof body?.hash === 'string' ? body.hash : '';
+      let closed = 0;
+      for (const [h] of sessions) {
+        if (!hash || h === hash) {
+          sessions.delete(h);
+          closed++;
+        }
+      }
+      return json(res, 200, { closed });
+    }
     if (p === '/api/add') return json(res, 200, info(await addNzb(url.searchParams.get('nzb') ?? '')));
+    if (p === '/api/blocked' && req.method === 'POST')
+      return json(res, 200, { cleared: clearBlocklist() });
 
     // ---- Playback ----
     if (p === '/play') { // add the NZB, then redirect to the byte-serving URL
-      const n = url.searchParams.get('n');
-      const s = await addNzb(n ? Buffer.from(n, 'base64url').toString() : url.searchParams.get('nzb') ?? '');
+      const candidates = playCandidates(url.searchParams.get('n'), url.searchParams.get('nzb'));
+      if (!candidates.length) throw new HttpError('Missing NZB link', 400);
+      let s: Session | undefined;
+      let lastErr: unknown;
+      for (const candidate of candidates) {
+        if (isBlockedUrl(candidate)) continue;
+        try {
+          s = await addNzb(candidate);
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (!isReleaseFailure(err)) throw err;
+          markBlockedUrl(candidate, `${(err as Error)?.name}: ${(err as Error)?.message}`);
+          logger.warn(
+            { err, remaining: candidates.length - 1 },
+            'candidate release failed; trying next'
+          );
+        }
+      }
+      if (!s) {
+        if (lastErr) throw lastErr;
+        throw new HttpError('All matching releases are blocklisted as unplayable', 422);
+      }
       return void res.writeHead(302, { Location: `/${KEY}/stream/${s.nzb.hash}/${encodeURIComponent(s.filename)}` }).end();
     }
     const m = /^\/stream\/([0-9a-f]+)\//.exec(p);

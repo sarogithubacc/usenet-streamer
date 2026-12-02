@@ -163,7 +163,9 @@ export function groupNumericSplitSets(
   }
   const out: NumericSplitGroup[] = [];
   for (const [baseName, members] of map) {
-    if (members.length < 3) continue;
+    // Two chunks are enough: a strict `base.001, base.002` pair is still one
+    // byte stream, and small releases are often split in two.
+    if (members.length < 2) continue;
     members.sort((a, b) => a.volume - b.volume);
     // Require strictly consecutive ordinals (from 0 or 1): gaps or duplicates
     // mean the names only look like a split, so joining them would corrupt.

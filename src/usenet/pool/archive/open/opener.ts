@@ -42,6 +42,8 @@ export interface OpenInnerOptions {
   prefetchWindows?: number;
   /** Hole (all-providers 430) pad-vs-fail hook for the final range stream. */
   onHole?: ArchiveStreamOptions['onHole'];
+  /** Persisted damage to zero-fill without provider failover. */
+  knownHole?: ArchiveStreamOptions['knownHole'];
   slotBank?: SlotBank;
 }
 
@@ -52,6 +54,7 @@ function streamOptsFrom(opts: OpenInnerOptions): ArchiveStreamOptions {
     windowBytes: opts.windowBytes,
     prefetchWindows: opts.prefetchWindows,
     onHole: opts.onHole,
+    knownHole: opts.knownHole,
     slotBank: opts.slotBank,
   };
 }

@@ -47,6 +47,12 @@ export interface ParallelRangeStreamOptions {
     windowLength: number;
     kind: HoleKind;
   }) => HoleDecision;
+  /**
+   * Persisted-damage predicate: a window fully covered by a previously
+   * confirmed hole is zero-filled immediately instead of walking providers
+   * that already answered "missing". Offsets are archive-LOGICAL bytes.
+   */
+  knownHole?: (offset: number, length: number) => boolean;
 }
 
 /**
@@ -69,6 +75,7 @@ export class ParallelRangeStream extends OrderedParallelStream {
   private windowBytes: number;
   private primeBytes: number;
   private onHole?: ParallelRangeStreamOptions['onHole'];
+  private knownHole?: ParallelRangeStreamOptions['knownHole'];
   /** Fired on destroy/EOF to stop stale window walks (see class doc). */
   private abortController = new AbortController();
 
@@ -104,6 +111,7 @@ export class ParallelRangeStream extends OrderedParallelStream {
     this.windowBytes = windowBytes;
     this.primeBytes = primeBytes;
     this.onHole = opts.onHole;
+    this.knownHole = opts.knownHole;
   }
 
   private windowOffset(idx: number): number {
@@ -122,6 +130,14 @@ export class ParallelRangeStream extends OrderedParallelStream {
   protected startTask(idx: number): void {
     const length = this.windowLength(idx);
     const slot = this.slots.acquire(idx, length);
+    // Replay fast path: a window already proven missing on every provider is
+    // zero-filled without a fetch. Provider-failover is expensive and cannot
+    // recover bytes that no provider still holds.
+    if (this.knownHole?.(this.windowOffset(idx), length)) {
+      slot.fill(0, 0, length);
+      this.completeTask(idx, slot.subarray(0, length));
+      return;
+    }
     this.readAtIntoFn(
       slot,
       0,

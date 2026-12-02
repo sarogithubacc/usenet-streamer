@@ -26,6 +26,8 @@ export interface ArchiveStreamOptions {
   prefetchWindows?: number;
   /** Hole (all-providers 430) pad-vs-fail hook for the final range stream. */
   onHole?: ParallelRangeStreamOptions['onHole'];
+  /** Persisted damage to zero-fill without provider failover. */
+  knownHole?: ParallelRangeStreamOptions['knownHole'];
   slotBank?: SlotBank;
 }
 
@@ -42,6 +44,7 @@ export class ArchiveInnerStream implements SeekableStream {
   private readonly concurrency: number;
   private readonly prefetchWindows: number;
   private readonly onHole?: ParallelRangeStreamOptions['onHole'];
+  private readonly knownHole?: ParallelRangeStreamOptions['knownHole'];
   private readonly slotBank?: SlotBank;
 
   constructor(
@@ -77,6 +80,7 @@ export class ArchiveInnerStream implements SeekableStream {
       streamOpts.prefetchWindows ?? DEFAULT_PREFETCH_WINDOWS
     );
     this.onHole = streamOpts.onHole;
+    this.knownHole = streamOpts.knownHole;
     this.slotBank = streamOpts.slotBank;
   }
 
@@ -164,6 +168,7 @@ export class ArchiveInnerStream implements SeekableStream {
       concurrency: this.concurrency,
       maxBufferedBytes: this.prefetchWindows * this.windowBytes,
       onHole: this.onHole,
+      knownHole: this.knownHole,
       slotBank: this.slotBank,
       signal,
     });
