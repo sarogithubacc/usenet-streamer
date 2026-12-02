@@ -2,7 +2,6 @@ import { useMemo } from 'react';
 import {
   Alert,
   Box,
-  ButtonBase,
   Card,
   CardContent,
   Chip,
@@ -13,7 +12,7 @@ import {
   Stack,
   Typography,
 } from '@mui/material';
-import type { LiveStream, Stats } from '../api/client';
+import type { Stats } from '../api/client';
 import LiveThroughput from '../components/LiveThroughput';
 
 const MB = 1024 * 1024;
@@ -26,11 +25,9 @@ function fmtSpeed(bps: number): string {
 export default function Dashboard({
   stats,
   error,
-  onOpenStream,
 }: {
   stats: Stats | null;
   error: string | null;
-  onOpenStream: (s: LiveStream) => void;
 }) {
   const tiles = stats?.tiles;
   const streams = stats?.streams ?? [];
@@ -114,7 +111,7 @@ export default function Dashboard({
           Now streaming
         </Typography>
         {streams.length === 0 ? (
-          <Typography color="text.secondary">Nothing is playing right now. Start something from Watch.</Typography>
+          <Typography color="text.secondary">Nothing is playing right now.</Typography>
         ) : (
           <List>
             {streams.map((s) => {
@@ -122,11 +119,6 @@ export default function Dashboard({
               return (
                 <ListItem
                   key={s.id}
-                  secondaryAction={
-                    <ButtonBase onClick={() => onOpenStream(s)} sx={{ bgcolor: 'primary.main', color: '#0b1020', borderRadius: 2, px: 2.5, fontWeight: 700 }}>
-                      Play
-                    </ButtonBase>
-                  }
                 >
                   <ListItemText
                     primary={s.filename || 'Stream'}
@@ -164,11 +156,6 @@ export default function Dashboard({
             {recent.map((s) => (
               <ListItem
                 key={s.hash}
-                secondaryAction={
-                  <ButtonBase onClick={() => onOpenStream({ id: s.hash, nzbHash: s.hash, filename: s.filename, size: s.size, start: 0, bytesServed: s.size, bytesPerSec: 0, openedAt: 0 })} sx={{ bgcolor: 'primary.main', color: '#0b1020', borderRadius: 2, px: 2.5, fontWeight: 700 }}>
-                    Open
-                  </ButtonBase>
-                }
               >
                 <ListItemText primary={s.filename} secondary={`Ready to resume · ${(s.size / 1024 / 1024).toFixed(0)} MB`} />
               </ListItem>

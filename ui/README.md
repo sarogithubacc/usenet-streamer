@@ -7,7 +7,7 @@ functionality is removed**.
 
 ## Stack
 
-- **React 18** + **Vite 5**
+- **React 18** + **Vite 5** (2-tab UI: **Dashboard** + **Setup**)
 - **Material UI (MUI) v6** (`@mui/material`, `@mui/icons-material`, Emotion)
 - **MUI X Charts v7** — reactive live-throughput chart
 - Strict TypeScript, `noUnusedLocals`, `noUnusedParameters`
@@ -30,7 +30,6 @@ ui/
    │  └─ LiveThroughput.tsx  # rolling MUI X Chart of download speed
    └─ pages/
       ├─ Dashboard.tsx       # live tiles, now-streaming, recent, throughput
-      ├─ Watch.tsx           # search / NZB, player, results
       └─ Setup.tsx           # addon, providers, indexers, inline test status
 ```
 
@@ -55,10 +54,10 @@ docker run --rm -v "$PWD:/app" -w /app node:22 \
 
 - Auth: key read from `?key=` or `localStorage`, then appended to every request.
 - `GET /api/stats` → `{ tiles, streams, providers, sessions }`
-- `GET /api/sessions`, `GET /api/config`, `GET /api/search?q=`, `GET /api/add?nzb=`
-- `POST /api/save`, `POST /api/delete`, `POST /api/test`, `POST /api/sessions/close`
+- `GET /api/config`
+- `POST /api/save`, `POST /api/delete`, `POST /api/test`
 - Playback `/stream/<hash>/<filename>` (+ `key=`); `/play?...` redirect for Stremio.
-- Video stream URLs are keyed before use in `<video>`, VLC and clipboard links.
+- Playback (Streams inside Stremio) is unchanged; there is no in-app Watch tab.
 
 ## Coexistence / serving
 

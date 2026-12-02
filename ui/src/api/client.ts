@@ -47,14 +47,6 @@ export interface Stats {
   sessions: SessionInfo[];
 }
 
-export interface SearchHit {
-  title: string;
-  size: number;
-  indexer: string;
-  age?: number;
-  nzb: string;
-}
-
 export interface Provider {
   id: string;
   name: string;
@@ -89,12 +81,18 @@ export function currentKey(): string | null {
     try { window.localStorage.setItem(KEY_STORAGE, fromQuery); } catch { /* ignore */ }
     return fromQuery;
   }
-  // Served at /<KEY>/app: key is the path segment before "app".
   const parts = window.location.pathname.split('/').filter(Boolean);
+  // Served at /<KEY>/app: key is the path segment before "app".
   const appIdx = parts.indexOf('app');
   if (appIdx > 0) {
     try { window.localStorage.setItem(KEY_STORAGE, parts[appIdx - 1]); } catch { /* ignore */ }
     return decodeURIComponent(parts[appIdx - 1]);
+  }
+  // Served at /<KEY>/ : key is the first path segment (not an app route).
+  const first = parts[0];
+  if (first && first !== 'app' && first !== 'index.html') {
+    try { window.localStorage.setItem(KEY_STORAGE, first); } catch { /* ignore */ }
+    return decodeURIComponent(first);
   }
   try { return window.localStorage.getItem(KEY_STORAGE); } catch { return null; }
 }
@@ -118,9 +116,6 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const apiClient = {
   stats: () => api<Stats>('/api/stats'),
-  sessions: () => api<SessionInfo[]>('/api/sessions'),
-  search: (q: string) => api<SearchHit[]>(`/api/search?q=${encodeURIComponent(q)}`),
-  add: (nzb: string) => api<SessionInfo>(`/api/add?nzb=${encodeURIComponent(nzb)}`),
   config: () => api<Config>('/api/config'),
   test: (kind: string, id: string) =>
     api<{ ok: boolean; message: string }>('/api/test', {

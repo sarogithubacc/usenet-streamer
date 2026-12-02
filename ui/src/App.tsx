@@ -1,17 +1,17 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Box, ButtonBase, Stack, Typography, CircularProgress, Alert } from '@mui/material';
-import { apiClient, type LiveStream, type Stats } from './api/client';
+import { apiClient, type Stats } from './api/client';
 import Dashboard from './pages/Dashboard';
-import Watch from './pages/Watch';
 import Setup from './pages/Setup';
 
-export type Tab = 'dashboard' | 'watch' | 'setup';
+export type Tab = 'dashboard' | 'setup';
+
+const TABS: Tab[] = ['dashboard', 'setup'];
 
 export function App() {
   const [tab, setTab] = useState<Tab>('dashboard');
   const [stats, setStats] = useState<Stats | null>(null);
   const [statsError, setStatsError] = useState<string | null>(null);
-  const [playTarget, setPlayTarget] = useState<LiveStream | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -35,13 +35,6 @@ export function App() {
     };
   }, []);
 
-  const openStream = (s: LiveStream) => {
-    setPlayTarget(s);
-    setTab('watch');
-  };
-
-  const clearPlayTarget = useCallback(() => setPlayTarget(null), []);
-
   return (
     <Box className="app-shell">
       <Box>
@@ -54,7 +47,7 @@ export function App() {
       </Box>
 
       <Stack direction="row" spacing={1} sx={{ justifyContent: 'center' }}>
-        {(['dashboard', 'watch', 'setup'] as Tab[]).map((t) => (
+        {TABS.map((t) => (
           <ButtonBase
             key={t}
             onClick={() => setTab(t)}
@@ -73,10 +66,7 @@ export function App() {
         ))}
       </Stack>
 
-      {tab === 'dashboard' && (
-        <Dashboard stats={stats} error={statsError} onOpenStream={openStream} />
-      )}
-      {tab === 'watch' && <Watch playTarget={playTarget} clearPlayTarget={clearPlayTarget} />}
+      {tab === 'dashboard' && <Dashboard stats={stats} error={statsError} />}
       {tab === 'setup' && <Setup />}
 
       {statsError && <Alert severity="error">Live stats unavailable: {statsError}</Alert>}

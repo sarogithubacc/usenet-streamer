@@ -458,7 +458,6 @@ function serve(req: http.IncomingMessage, res: http.ServerResponse, s: Session) 
 }
 
 const KEY = cfg.key;
-const PUB = path.resolve(env.PUBLIC_DIR ?? 'public');
 /** Built React (MUI) UI served additively; vanilla UI stays as fallback. */
 const REACT_DIST = path.resolve(env.PUBLIC_DIR_REACT ?? 'ui-dist');
 const REACT_INDEX = path.join(REACT_DIST, 'index.html');
@@ -565,27 +564,26 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'OPTIONS') return void res.writeHead(204).end();
     const url = new URL(req.url ?? '/', 'http://x');
     let p = url.pathname;
-    const prefixed = p.startsWith(`/${KEY}/`);
-    if (prefixed) p = p.slice(KEY.length + 1); // Stremio style: /<key>/manifest.json
-    if (p === '/' || p === '/index.html')
-      return void res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
-        .end(fs.readFileSync(path.join(PUB, 'index.html')));
-
-    // ---- React (MUI) UI, additive, never breaks the vanilla UI ----
-    if (reactAvailable()) {
-      // Built assets carry no secrets and are served before key checks.
-      if (p.startsWith('/assets/') || p === '/favicon.svg' || p === '/favicon.ico') {
-        const file = safeJoin(REACT_DIST, p);
-        if (file && serveStaticFile(res, file)) return;
-      }
-      // SPA shell at /app (+ key-prefixed /<key>/app). Keep vanilla at /.
-      const appPath = p === '/app' || p === '/app/' || p === '/app/index.html';
-      if (appPath)
-        return void res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
-          .end(fs.readFileSync(REACT_INDEX));
+    // Key can be a path prefix (/<key>/…), a bare /<key>, or a ?key= param.
+    let keyed = url.searchParams.get('key') === KEY;
+    if (p.startsWith(`/${KEY}/`)) { keyed = true; p = p.slice(KEY.length + 1); } // Stremio style: /<key>/manifest.json
+    else if (p === `/${KEY}`) { keyed = true; p = '/'; }
+    // ---- React (MUI) UI is the default page; vanilla kept as fallback ----
+    const react = reactAvailable();
+    // Built assets carry no secrets and are served before key checks.
+    if (react && (p.startsWith('/assets/') || p === '/favicon.svg' || p === '/favicon.ico')) {
+      const file = safeJoin(REACT_DIST, p);
+      if (file && serveStaticFile(res, file)) return;
     }
+    // SPA shell at /, /index.html, /<key>/, /<key>/index.html, /app, /<key>/app.
+    const isIndex =
+      p === '/' || p === '/index.html' ||
+      p === '/app' || p === '/app/' || p === '/app/index.html';
+    if (isIndex && react)
+      return void res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
+        .end(fs.readFileSync(REACT_INDEX));
 
-    if (!prefixed && url.searchParams.get('key') !== KEY) return void json(res, 401, { error: 'Access key required' });
+    if (!keyed) return void json(res, 401, { error: 'Access key required' });
 
     // ---- Stremio addon ----
     if (p === '/manifest.json')
@@ -652,7 +650,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true, message: await (kind === 'provider' ? testProvider(target as Prov) : testIndexer(target as Idx)) });
     }
 
-    // ---- Watch UI API ----
+    // ---- Playback + session API ----
     if (p === '/api/search') {
       if (!cfg.indexers.length) return json(res, 501, { error: 'Add an indexer in Setup first, or use the NZB link tab.' });
       const { hits, errors } = await searchAllDetailed(cfg.indexers, { t: 'search', q: url.searchParams.get('q') ?? '' });
