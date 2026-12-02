@@ -16,6 +16,7 @@ Settings live in the `data` volume (`/data/config.json`, also the segment cache)
 - Plain video NZBs (`.mkv`, `.mp4`, `.m4v`, `.avi`, `.ts`, `.webm`, `.mov`, `.m2ts`).
 - Stored RAR/7z archive NZBs streamed by random access (no full extract-to-disk). The archive is parsed, the main inner video is located, and byte ranges are served on demand.
 - Raw numeric-split videos (`Movie.mkv.001..NNN`) joined into one seekable stream; obfuscated plain videos identified by container magic.
+- PAR2 FileDescription recovery for obfuscated filenames and volume sets (no Reed-Solomon repair).
 - Archive layouts and confirmed damage holes are cached, so replays skip header re-parsing and known-dead articles.
 - Newznab indexers (NZBHydra2, Prowlarr and most direct indexers).
 - Multiple NNTP providers with backup/failover, dead-release blocklisting, and candidate failover.
@@ -23,7 +24,7 @@ Settings live in the `data` volume (`/data/config.json`, also the segment cache)
 
 ## Limitations / not yet
 - Compressed/solid/unsupported archive layouts may be unstreamable; random-access streaming works best for stored archives.
-- PAR2 repair is not implemented; small missing parts are zero-filled under strict caps, and obfuscated archive volume names are not yet recovered from PAR2.
+- PAR2 Reed-Solomon repair is not implemented; small missing parts are zero-filled under strict caps, and PAR2 is used for filename recovery only.
 - Dead releases are blocklisted after they fail, but releases are not pre-checked before listing.
 - First open of an archive release may take longer while headers/fragments are parsed and initial segments are fetched.
 

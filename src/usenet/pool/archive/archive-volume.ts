@@ -136,7 +136,8 @@ export interface NumericSplitGroup {
 const NUMERIC_SPLIT = /^(.+)\.(\d{2,4})$/;
 
 /**
- * Group raw numeric-split files (`x.001..x.NNN`) into ordered join sets: ≥3
+ * Group raw numeric-split files (`x.001..x.NNN`) into ordered join sets: two
+ * chunks are enough.
  * members with consecutive ordinals under one base name. Filenames that match
  * a real archive volume scheme (`.partNN.rar`, `.rNN`, `.7z.NNN`, ...) or PAR2
  * are excluded, since those carry per-volume structure and are handled as archives.

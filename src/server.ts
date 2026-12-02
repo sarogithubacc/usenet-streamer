@@ -274,15 +274,27 @@ async function addNzb(nzbUrl: string): Promise<Session> {
   ) {
     file = undefined;
   }
-  // Obfuscated posts carry random names; the container magic decides.
+  // Obfuscated posts carry random names; the container magic decides. A plain
+  // probe that fails on every candidate (e.g. all leading heads dead) must not
+  // veto the archive fallback below, but the error is remembered so a combined
+  // failure still surfaces the original diagnosis.
+  let plainProbeErr: unknown;
   if (!file && !archiveContent) {
-    const detected = await detectPlainMedia(nzb, getPool());
-    if (detected) {
-      file = detected.file;
-      const ext = extensionForFormat(detected.type.format);
-      if (ext && !new RegExp(`\\.${ext}$`, 'i').test(file.filename ?? '')) {
-        filenameOverride = `${file.filename || 'video'}.${ext}`;
+    try {
+      const detected = await detectPlainMedia(nzb, getPool());
+      if (detected) {
+        file = detected.file;
+        const ext = extensionForFormat(detected.type.format);
+        if (ext && !new RegExp(`\\.${ext}$`, 'i').test(file.filename ?? '')) {
+          filenameOverride = `${file.filename || 'video'}.${ext}`;
+        }
       }
+    } catch (err) {
+      plainProbeErr = err;
+      logger.debug(
+        { hash: nzb.hash, err: (err as Error)?.message },
+        'plain media probe failed; falling through to archive inspection'
+      );
     }
   }
   if (!file && archiveContent) {
@@ -307,27 +319,36 @@ async function addNzb(nzbUrl: string): Promise<Session> {
     // No name-based video: this may still be an archive with obfuscated volume
     // names (RAR identity recovery) or a numeric-split archive. Archive open
     // inspects all supported sets and throws a definitive error if none play.
+    const plainErr = plainProbeErr;
     const p = (async () => {
       let archiveSize = 0;
-      const opened = await openArchiveNzbVideo(nzb, getPool(), options, {
-        onHole: archiveHolePolicy(holeBytes, () => archiveSize, () => {
-          markBlockedUrl(nzbUrl, 'archive damage exceeds pad caps');
-        }),
-        holeBytes,
-      });
-      archiveSize = opened.size;
-      const s: Session = {
-        nzb, file: nzb.files[0], stream: opened.stream,
-        filename: opened.filename, size: opened.size, last: Date.now(), nzbUrl,
-        holeBytes, voidPlan, matroska: isMatroska(opened.filename),
-        cachedLayout: opened.cached,
-      };
-      sessions.set(nzb.hash, s);
-      logger.info(
-        { hash: nzb.hash, file: s.filename, size: s.size, cachedLayout: opened.cached },
-        'archive session opened'
-      );
-      return s;
+      try {
+        const opened = await openArchiveNzbVideo(nzb, getPool(), options, {
+          onHole: archiveHolePolicy(holeBytes, () => archiveSize, () => {
+            markBlockedUrl(nzbUrl, 'archive damage exceeds pad caps');
+          }),
+          holeBytes,
+        });
+        archiveSize = opened.size;
+        const s: Session = {
+          nzb, file: nzb.files[0], stream: opened.stream,
+          filename: opened.filename, size: opened.size, last: Date.now(), nzbUrl,
+          holeBytes, voidPlan, matroska: isMatroska(opened.filename),
+          cachedLayout: opened.cached,
+        };
+        sessions.set(nzb.hash, s);
+        logger.info(
+          { hash: nzb.hash, file: s.filename, size: s.size, cachedLayout: opened.cached },
+          'archive session opened'
+        );
+        return s;
+      } catch (archiveErr) {
+        // When plain probing already established dead/undesired articles, keep
+        // surfacing that diagnosis (it feeds failover + blocklisting) rather than
+        // letting the archive fallback mask it.
+        if (plainErr !== undefined) throw plainErr;
+        throw archiveErr;
+      }
     })();
     pendingExtractions.set(nzb.hash, p);
     try { return await p; } finally { pendingExtractions.delete(nzb.hash); }

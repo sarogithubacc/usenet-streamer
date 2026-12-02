@@ -39,6 +39,18 @@ const splitParts = SPLIT_NAMES.map((name, fi) => {
 });
 const splitNzbXml = `<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">${splitParts.map((f) => `<file poster="a@b" date="1700000000" subject="[1/1] - &quot;${f.name}&quot; yEnc (1/${f.ids.length})"><groups><group>alt.binaries.test</group></groups><segments>${f.ids.map((id, i) => `<segment bytes="${PART}" number="${i + 1}">${id}</segment>`).join('')}</segments></file>`).join('')}</nzb>`;
 
+// Minimal two-part numeric split: Pair.Only.mkv.001/.002 -> one joined file.
+const pairSplitAt = Math.floor(FILE_SIZE / 2);
+const pairParts = ['Pair.Only.mkv.001', 'Pair.Only.mkv.002'].map((name, fi) => {
+  const begin = fi === 0 ? 0 : pairSplitAt;
+  const payload = data.subarray(begin, fi === 0 ? pairSplitAt : FILE_SIZE);
+  const n = Math.ceil(payload.length / PART);
+  const pids = Array.from({ length: n }, (_, i) => `pp${fi + 1}-${i + 1}@test`);
+  pids.forEach((id, i) => articleRegistry.set(id, () => articleFor(payload, name, i, PART)));
+  return { name, ids: pids, sizes: Array.from({ length: n }, (_, i) => Math.min(PART, payload.length - i * PART)) };
+});
+const pairNzbXml = `<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">${pairParts.map((f) => `<file poster="a@b" date="1700000000" subject="[1/1] - &quot;${f.name}&quot; yEnc (1/${f.ids.length})"><groups><group>alt.binaries.test</group></groups><segments>${f.ids.map((id, i) => `<segment bytes="${f.sizes[i]}" number="${i + 1}">${id}</segment>`).join('')}</segments></file>`).join('')}</nzb>`;
+
 // Real 7z multi-volume archive built at test time (stored video, no password).
 const arcDir = fs.mkdtempSync('/tmp/ms-arc-');
 fs.writeFileSync(path.join(arcDir, 'Feature.mkv'), data);
@@ -58,6 +70,72 @@ const arcParts = arcVolumes.map((name, fi) => {
   return { name, ids: aids, sizes: Array.from({ length: n }, (_, i) => Math.min(PART, payload.length - i * PART)) };
 });
 const arcNzbXml = `<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">${arcParts.map((f) => `<file poster="a@b" date="1700000000" subject="[1/1] - &quot;${f.name}&quot; yEnc (1/${f.ids.length})"><groups><group>alt.binaries.test</group></groups><segments>${f.ids.map((id, i) => `<segment bytes="${f.sizes[i]}" number="${i + 1}">${id}</segment>`).join('')}</segments></file>`).join('')}</nzb>`;
+
+// Minimal valid RAR4 single-volume archive with one STORED file. This exercises
+// the native RAR parser without depending on external rar creation tools.
+function rar4Stored(name, payload) {
+  const sig = Buffer.from([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00]);
+  const main = Buffer.alloc(13);
+  main[2] = 0x73;
+  main.writeUInt16LE(13, 5);
+  const nameBuf = Buffer.from(name, 'utf8');
+  const fileHeader = Buffer.alloc(32 + nameBuf.length);
+  fileHeader[2] = 0x74;
+  fileHeader.writeUInt16LE(0x8000, 3);
+  fileHeader.writeUInt16LE(fileHeader.length, 5);
+  fileHeader.writeUInt32LE(payload.length, 7);
+  fileHeader.writeUInt32LE(payload.length, 11);
+  fileHeader[15] = 3;
+  fileHeader[24] = 20;
+  fileHeader[25] = 0x30;
+  fileHeader.writeUInt16LE(nameBuf.length, 26);
+  fileHeader.writeUInt32LE(0x20, 28);
+  nameBuf.copy(fileHeader, 32);
+  return Buffer.concat([sig, main, fileHeader, payload]);
+}
+const rarBytes = rar4Stored('Rar.Feature.mkv', data);
+const rarPartCount = Math.ceil(rarBytes.length / PART);
+const rarIds = Array.from({ length: rarPartCount }, (_, i) => `rar${i + 1}@test`);
+rarIds.forEach((id, i) => articleRegistry.set(id, () => articleFor(rarBytes, 'Rar.Release.rar', i, PART)));
+const rarSizes = Array.from({ length: rarPartCount }, (_, i) => Math.min(PART, rarBytes.length - i * PART));
+const rarNzbXml = `<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="a@b" date="1700000000" subject="[1/1] - &quot;Rar.Release.rar&quot; yEnc (1/${rarPartCount})"><groups><group>alt.binaries.test</group></groups><segments>${rarIds.map((id, i) => `<segment bytes="${rarSizes[i]}" number="${i + 1}">${id}</segment>`).join('')}</segments></file></nzb>`;
+
+// Multi-volume obfuscated RAR (RAR4): two volumes with random names and no
+// PAR2, split by content. Volume identity recovery must rebuild the set from
+// the RAR headers and play the inner video byte-exactly.
+function rar4Volume({ name, payload, beginsBefore, continuesAfter, firstVolume, unpSize }) {
+  const sig = Buffer.from([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00]);
+  const main = Buffer.alloc(13);
+  main[2] = 0x73;
+  main.writeUInt16LE(firstVolume ? 0x0100 : 0, 3);
+  main.writeUInt16LE(13, 5);
+  const nameBuf = Buffer.from(name, 'utf8');
+  const fh = Buffer.alloc(32 + nameBuf.length);
+  fh[2] = 0x74;
+  fh.writeUInt16LE(0x8000, 3);
+  fh.writeUInt16LE(fh.length, 5);
+  fh.writeUInt32LE(payload.length, 7);
+  fh.writeUInt32LE(unpSize, 11);
+  fh[15] = 3;
+  fh[24] = 20;
+  fh[25] = 0x30;
+  fh.writeUInt16LE(nameBuf.length, 26);
+  fh.writeUInt32LE(0x20, 28);
+  nameBuf.copy(fh, 32);
+  fh.writeUInt16LE(0x8000 | (beginsBefore ? 0x0001 : 0) | (continuesAfter ? 0x0002 : 0), 3);
+  return Buffer.concat([sig, main, fh, payload]);
+}
+const rarNameA = 'a8f3c9d2e1', rarNameB = 'b2c4d6e8f0a';
+const rarSplitAt = 1_400_000;
+const rarVolA = rar4Volume({ name: 'Rar.Feat.mkv', payload: data.subarray(0, rarSplitAt), beginsBefore: false, continuesAfter: true, firstVolume: true, unpSize: data.length });
+const rarVolB = rar4Volume({ name: 'Rar.Feat.mkv', payload: data.subarray(rarSplitAt), beginsBefore: true, continuesAfter: false, firstVolume: false, unpSize: data.length });
+articleRegistry.set('rm0@test', () => articleFor(rarVolA, 'Rar.Feat.mkv', 0, rarVolA.length));
+articleRegistry.set('rm1@test', () => articleFor(rarVolB, 'Rar.Feat.mkv', 0, rarVolB.length));
+const rarNzbFiles = [
+  { subject: rarNameA, id: 'rm0@test', size: rarVolA.length },
+  { subject: rarNameB, id: 'rm1@test', size: rarVolB.length },
+];
+const rar2NzbXml = `<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">${rarNzbFiles.map((f) => `<file poster="a@b" date="1700000000" subject="[1/1] - &quot;${f.subject}&quot; yEnc (1/1)"><groups><group>alt.binaries.test</group></groups><segments><segment bytes="${f.size}" number="1">${f.id}</segment></segments></file>`).join('')}</nzb>`;
 
 // Large archive with one data article dead on every provider: playback must
 // pad the affected 1 MiB window, and a replay must reuse the persisted hole
@@ -152,7 +230,7 @@ let xFetches = 0;
 const nzbSrv = http.createServer((q, r) => {
   nzbFetches++;
   if (q.url.endsWith('/x.nzb')) xFetches++;
-  const xml = q.url.includes('par2') ? par2NzbXml : q.url.includes('arcdead') ? bigDeadXml : q.url.includes('dead') ? deadNzbXml : q.url.includes('obf') ? obfNzbXml : q.url.includes('split') ? splitNzbXml : q.url.includes('arc') ? arcNzbXml : nzbXml;
+  const xml = q.url.includes('par2') ? par2NzbXml : q.url.includes('arcdead') ? bigDeadXml : q.url.includes('dead') ? deadNzbXml : q.url.includes('obf') ? obfNzbXml : q.url.includes('split') ? splitNzbXml : q.url.includes('arc') ? arcNzbXml : q.url.includes('rar2') ? rar2NzbXml : q.url.includes('rar') ? rarNzbXml : q.url.includes('pair') ? pairNzbXml : nzbXml;
   r.writeHead(200, { 'Content-Type': 'application/x-nzb' }).end(xml);
 });
 await new Promise((r) => nzbSrv.listen(11920, r));
@@ -249,6 +327,31 @@ if (arcLoc) {
     const replayBytes = Buffer.from(await (await fetch(base + replayLoc)).arrayBuffer());
     check('archive replay byte-exact', replayBytes.equals(data));
   }
+}
+// Two-part numeric split: Pair.Only.mkv.001/.002 must join into one stream.
+const pairPlay = await fetch(`${base}/play?nzb=${encodeURIComponent('http://127.0.0.1:11920/pair.nzb')}&key=k`, { redirect: 'manual' });
+const pairLoc = pairPlay.headers.get('location');
+check('two-part numeric split joins', pairPlay.status === 302 && /Pair\.Only\.mkv$/.test(pairLoc ?? ''));
+if (pairLoc) {
+  const pair = Buffer.from(await (await fetch(base + pairLoc)).arrayBuffer());
+  check(`two-part joined stream is byte-exact (${pair.length} B)`, pair.equals(data));
+}
+// Single-volume RAR via name-based grouping.
+const rarPlay = await fetch(`${base}/play?nzb=${encodeURIComponent('http://127.0.0.1:11920/rar.nzb')}&key=k`, { redirect: 'manual' });
+const rarLoc = rarPlay.headers.get('location');
+check('rar single-volume opens via name group', rarPlay.status === 302 && /Rar\.Feature\.mkv$/.test(rarLoc ?? ''));
+if (rarLoc) {
+  const rar = Buffer.from(await (await fetch(base + rarLoc)).arrayBuffer());
+  check(`rar inner stream is byte-exact (${rar.length} B)`, rar.equals(data));
+}
+// Obfuscated multi-volume RAR: no volume names survived, so content-derived
+// volume identity must recover the split chain and play the inner video.
+const rar2Play = await fetch(`${base}/play?nzb=${encodeURIComponent('http://127.0.0.1:11920/rar2.nzb')}&key=k`, { redirect: 'manual' });
+const rar2Loc = rar2Play.headers.get('location');
+check('obfuscated multi-volume RAR opens via identity', rar2Play.status === 302 && /Rar\.Feat\.mkv$/.test(rar2Loc ?? ''));
+if (rar2Loc) {
+  const rar2 = Buffer.from(await (await fetch(base + rar2Loc)).arrayBuffer());
+  check(`obfuscated RAR inner stream is byte-exact (${rar2.length} B)`, rar2.equals(data));
 }
 // Damaged archive: the dead data article pads exactly one 1 MiB window; the
 // rest stays byte-exact, and the replay pre-pads from the persisted hole map

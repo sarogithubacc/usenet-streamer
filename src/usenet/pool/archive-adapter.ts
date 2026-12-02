@@ -432,7 +432,7 @@ async function identityRarArchiveSets(
       );
     })
     .slice(0, 64);
-  if (candidates.length < 2) return [];
+  if (candidates.length < 1) return [];
 
   const limit = pLimit(6);
   const identified: IdentifiedFile[] = [];

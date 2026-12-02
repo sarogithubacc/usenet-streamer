@@ -172,9 +172,16 @@ export function groupByVolumeIdentity(
     const byPosition = [...group].sort((a, b) => a.index - b.index);
     const ordered = orderByVolumeNumber(group) ?? byPosition;
     if (!isCompleteChain(ordered)) continue;
-    // A lone volume must claim to BE a whole archive, else a middle volume of a
-    // set whose inner files don't span volumes passes the chain test alone.
-    if (ordered.length === 1 && !ordered[0].identity.isFirstVolume) continue;
+    // A lone volume must claim to BE a whole archive: not continued from an
+    // earlier volume and not continuing into a later one (the chain check above
+    // already rejects split groups of >1 that don't line up).
+    const lone = ordered[0].identity;
+    if (
+      ordered.length === 1 &&
+      (lone.continuedFromPrevious || lone.continuesInNext)
+    ) {
+      continue;
+    }
     // More than one volume claiming to be the first means two archives got
     // merged on a shared inner name (reposts, fills).
     if (ordered.filter((m) => m.identity.isFirstVolume).length > 1) continue;
