@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Box, ButtonBase, Stack, Typography, CircularProgress, Alert } from '@mui/material';
+import { Box, ButtonBase, Stack, CircularProgress, Alert } from '@mui/material';
 import { apiClient, type Stats } from './api/client';
 import Dashboard from './pages/Dashboard';
 import Setup from './pages/Setup';
@@ -37,28 +37,31 @@ export function App() {
 
   return (
     <Box className="app-shell">
-      <Box>
-        <Typography variant="h1" component="h1" fontSize="clamp(1.55rem, 7vw, 2.05rem)" letterSpacing="-0.035em">
-          Usenet Streaming
-          <Box component="small" sx={{ display: 'block', fontSize: '0.86rem', fontWeight: 400, color: 'text.secondary', mt: 1 }}>
-            Your Usenet provider, straight to your player
-          </Box>
-        </Typography>
+      <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, px: 0.5 }}>
+        <Box>
+          <Box className="app-title" component="h1">Usenet Streaming</Box>
+          <Box className="app-subtitle">Your Usenet provider, straight to your player</Box>
+        </Box>
       </Box>
 
-      <Stack direction="row" spacing={1} sx={{ justifyContent: 'center' }}>
+      <Stack
+        direction="row"
+        spacing={0.5}
+        sx={{ p: 0.5, bgcolor: 'background.paper', border: '1px solid', borderColor: 'divider', borderRadius: 999 }}
+      >
         {TABS.map((t) => (
           <ButtonBase
             key={t}
             onClick={() => setTab(t)}
             sx={{
+              flex: 1,
               bgcolor: tab === t ? 'primary.main' : 'transparent',
               color: tab === t ? '#0b1020' : 'text.secondary',
               borderRadius: 999,
-              minHeight: 42,
-              px: 3,
+              minHeight: 36,
+              px: 2,
               fontWeight: 650,
-              '&:hover': { bgcolor: tab === t ? 'primary.main' : 'action.hover' },
+              fontSize: '0.82rem',
             }}
           >
             {t[0].toUpperCase() + t.slice(1)}
@@ -69,10 +72,10 @@ export function App() {
       {tab === 'dashboard' && <Dashboard stats={stats} error={statsError} />}
       {tab === 'setup' && <Setup />}
 
-      {statsError && <Alert severity="error">Live stats unavailable: {statsError}</Alert>}
+      {statsError && <Alert severity="error" sx={{ py: 0 }}>Live stats unavailable: {statsError}</Alert>}
       {!stats && !statsError && (
         <Box sx={{ display: 'flex', justifyContent: 'center', py: 6 }}>
-          <CircularProgress />
+          <CircularProgress size={24} />
         </Box>
       )}
     </Box>

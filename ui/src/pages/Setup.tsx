@@ -1,96 +1,67 @@
 import { useEffect, useState } from 'react';
-import { Box, Button, ButtonBase, Card, CardContent, Stack, TextField, Typography } from '@mui/material';
+import {
+  Alert,
+  Box,
+  Button,
+  Card,
+  CardContent,
+  Checkbox,
+  FormControlLabel,
+  Stack,
+  TextField,
+  Typography,
+  ButtonBase,
+} from '@mui/material';
 import { apiClient, type Config, type Indexer } from '../api/client';
+
+type TestState = { state: 'testing' | 'ok' | 'err'; text: string };
+
+const emptyProvider = {
+  name: '', host: '', port: '563', username: '', password: '',
+  maxConnections: '20', tls: true, isBackup: false,
+};
+
+function SectionTitle({ children }: { children: React.ReactNode }) {
+  return <Typography variant="overline" className="section-label" sx={{ px: 0.5, display: 'block' }}>{children}</Typography>;
+}
+
+function TestBadge({ s }: { s?: TestState }) {
+  if (!s) return null;
+  const color = s.state === 'err' ? 'error.main' : s.state === 'ok' ? 'secondary.main' : 'text.secondary';
+  return (
+    <Typography variant="caption" sx={{ display: 'block', mt: 0.5, color, overflowWrap: 'anywhere', lineHeight: 1.35 }}>
+      {s.text}
+    </Typography>
+  );
+}
 
 export default function Setup() {
   const [cfg, setCfg] = useState<Config | null>(null);
   const [msg, setMsg] = useState('');
-  const [formErr, setFormErr] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
   const [maxSizeGB, setMaxSizeGB] = useState('0');
   const [maxResults, setMaxResults] = useState('20');
-  /** Inline per-row test status near the Test button, keyed `kind:id`. */
-  const [testStatus, setTestStatus] = useState<Record<string, { state: 'testing' | 'ok' | 'err'; text: string }>>({});
+  const [testStatus, setTestStatus] = useState<Record<string, TestState>>({});
+  const [prov, setProv] = useState({ ...emptyProvider });
+  const [idx, setIdx] = useState({ name: '', url: '', apiKey: '' });
 
   useEffect(() => {
     let cancelled = false;
-    const load = async () => {
+    (async () => {
       try {
         const c = await apiClient.config();
         if (cancelled) return;
         setCfg(c);
         setMaxSizeGB(String(c.settings.maxSizeGB));
         setMaxResults(String(c.settings.maxResults));
-      } catch (e) {
-        if (!cancelled) setMsg((e as Error).message);
-      }
-    };
-    void load();
+      } catch (e) { if (!cancelled) setErr((e as Error).message); }
+    })();
     return () => { cancelled = true; };
   }, []);
 
-  if (!cfg) {
-    return (
-      <Stack spacing={2}>
-        <Typography>Loading setup…</Typography>
-      </Stack>
-    );
-  }
-
-  const saveProvider = async (form: HTMLFormElement) => {
-    const data = new FormData(form);
-    const item: Record<string, unknown> = {
-      name: String(data.get('name') ?? ''),
-      host: String(data.get('host') ?? ''),
-      port: Number(data.get('port') ?? 563),
-      username: String(data.get('username') ?? ''),
-      password: String(data.get('password') ?? ''),
-      maxConnections: Number(data.get('maxConnections') ?? 20),
-      tls: Boolean(data.get('tls')),
-      isBackup: Boolean(data.get('isBackup')),
-    };
-    if (!item.host) return;
-    try {
-      const next = await apiClient.save('provider', item);
-      setCfg(next);
-      setMsg('Provider added. Press Test to check the login.');
-    } catch (e) {
-      setFormErr((e as Error).message);
-    }
-  };
-
-  const saveIndexer = async (form: HTMLFormElement) => {
-    const data = new FormData(form);
-    const item: Record<string, unknown> = {
-      name: String(data.get('name') ?? ''),
-      url: String(data.get('url') ?? ''),
-      apiKey: String(data.get('apiKey') ?? ''),
-    };
-    if (!/^https?:\/\//.test(String(item.url))) {
-      setFormErr('Indexer URL must start with http:// or https://');
-      return;
-    }
-    try {
-      const next = await apiClient.save('indexer', item);
-      setCfg(next);
-      setMsg('Indexer added. Press Test to check the key.');
-    } catch (e) {
-      setFormErr((e as Error).message);
-    }
-  };
-
-  const saveSettings = async () => {
-    try {
-      const next = await apiClient.save('settings', { maxSizeGB: Number(maxSizeGB) || 0, maxResults: Math.min(60, Math.max(1, Number(maxResults) || 20)) });
-      setCfg(next);
-      setMsg('Saved');
-    } catch (e) {
-      setFormErr((e as Error).message);
-    }
-  };
-
   const test = async (kind: 'provider' | 'indexer', id: string) => {
     const key = `${kind}:${id}`;
-    setFormErr(null);
+    setErr(null);
     setTestStatus((m) => ({ ...m, [key]: { state: 'testing', text: 'Checking…' } }));
     try {
       const r = await apiClient.test(kind, id);
@@ -101,135 +72,151 @@ export default function Setup() {
   };
 
   const del = async (kind: 'provider' | 'indexer', id: string) => {
-    const next = await apiClient.delete(kind, id);
-    setCfg(next);
-    setMsg('Removed');
+    setErr(null);
+    try { setCfg(await apiClient.delete(kind, id)); setMsg('Removed'); }
+    catch (e) { setErr((e as Error).message); }
   };
 
+  if (!cfg) {
+    return <Typography variant="body2" color="text.secondary" sx={{ px: 1 }}>Loading setup…</Typography>;
+  }
+
+  const addProvider = async () => {
+    if (!prov.host.trim()) return;
+    setErr(null);
+    try {
+      const next = await apiClient.save('provider', {
+        name: prov.name, host: prov.host.trim(), port: Number(prov.port) || 563,
+        username: prov.username, password: prov.password,
+        maxConnections: Math.min(100, Math.max(1, Number(prov.maxConnections) || 20)),
+        tls: prov.tls, isBackup: prov.isBackup,
+      });
+      setCfg(next); setMsg('Provider added. Press Test to check the login.'); setProv({ ...emptyProvider });
+    } catch (e) { setErr((e as Error).message); }
+  };
+
+  const addIndexer = async () => {
+    if (!/^https?:\/\//.test(idx.url)) { setErr('Indexer URL must start with http:// or https://'); return; }
+    setErr(null);
+    try {
+      const next = await apiClient.save('indexer', { name: idx.name, url: idx.url.trim(), apiKey: idx.apiKey });
+      setCfg(next); setMsg('Indexer added. Press Test to check the key.'); setIdx({ name: '', url: '', apiKey: '' });
+    } catch (e) { setErr((e as Error).message); }
+  };
+
+  const saveSettings = async () => {
+    setErr(null);
+    try {
+      const next = await apiClient.save('settings', {
+        maxSizeGB: Number(maxSizeGB) || 0,
+        maxResults: Math.min(60, Math.max(1, Number(maxResults) || 20)),
+      });
+      setCfg(next); setMsg('Saved');
+    } catch (e) { setErr((e as Error).message); }
+  };
+
+  const addonStremio = cfg.addon.replace(/^https?:/, 'stremio:');
+
   return (
-    <Stack spacing={3}>
-      <Card>
-        <CardContent>
-          <Typography variant="h2" sx={{ fontSize: '0.74rem', textTransform: 'uppercase', letterSpacing: '0.09em', color: 'text.secondary', mb: 1.5, fontWeight: 700 }}>
-            Stremio addon
-          </Typography>
-          <Box sx={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 1 }}>
-            <TextField fullWidth size="small" value={cfg.addon} InputProps={{ readOnly: true }} />
-            <Button onClick={() => void navigator.clipboard.writeText(cfg.addon).catch(() => undefined)}>Copy</Button>
-          </Box>
-          <Typography variant="body2" color="text.secondary">
-            Paste this into Stremio's addon search, or install it directly. Stremio needs https for servers other than localhost.
-          </Typography>
-        </CardContent>
-      </Card>
+    <Stack spacing={1.5}>
+      {msg && <Alert severity="success" sx={{ py: 0 }} onClose={() => setMsg('')}>{msg}</Alert>}
+      {err && <Alert severity="error" sx={{ py: 0 }} onClose={() => setErr(null)}>{err}</Alert>}
 
-      <Card>
-        <CardContent>
-          <Typography variant="h2" sx={{ fontSize: '0.74rem', textTransform: 'uppercase', letterSpacing: '0.09em', color: 'text.secondary', mb: 1.5, fontWeight: 700 }}>
-            Usenet providers
-          </Typography>
-          {cfg.providers.map((p) => (
-            <Box key={p.id} sx={{ py: 1, borderBottom: 1, borderColor: 'divider' }}>
-              <Box sx={{ display: 'flex', justifyContent: 'space-between', gap: 1 }}>
-                <Box>
-                  <Typography fontWeight={650}>{p.name}{p.isBackup ? ' (backup)' : ''}</Typography>
-                  <Typography variant="body2" color="text.secondary">{p.host}:{p.port} · {p.maxConnections} connections</Typography>
-                </Box>
-                <Stack direction="row" spacing={1}>
-                  <ButtonBase onClick={() => void test('provider', p.id)}>Test</ButtonBase>
-                  <ButtonBase onClick={() => void del('provider', p.id)}>Remove</ButtonBase>
-                </Stack>
-              </Box>
-              {testStatus[`provider:${p.id}`] && (
-                <Typography
-                  variant="body2"
-                  color={testStatus[`provider:${p.id}`].state === 'err' ? 'error' : testStatus[`provider:${p.id}`].state === 'ok' ? 'secondary' : 'text.secondary'}
-                  sx={{ mt: 0.5, overflowWrap: 'anywhere' }}
-                >
-                  {testStatus[`provider:${p.id}`].text}
+      {/* Stremio addon */}
+      <SectionTitle>Stremio addon</SectionTitle>
+      <Card><CardContent sx={{ p: 1.25, '&:last-child': { pb: 1.25 } }}>
+        <Box sx={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 1 }}>
+          <TextField fullWidth value={cfg.addon} InputProps={{ readOnly: true }} sx={{ '& input': { fontSize: '0.74rem' } }} />
+          <Button variant="outlined" onClick={() => void navigator.clipboard.writeText(cfg.addon).catch(() => undefined)}>Copy</Button>
+        </Box>
+        <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.75 }}>
+          Paste into Stremio's addon search, or <a href={addonStremio} style={{ color: '#7c9cff' }}>install directly</a>. Stremio needs https off localhost.
+        </Typography>
+      </CardContent></Card>
+
+      {/* Providers */}
+      <SectionTitle>Usenet providers</SectionTitle>
+      <Card><CardContent sx={{ p: 1.25, '&:last-child': { pb: 1.25 } }}>
+        {cfg.providers.length === 0 && <Typography variant="body2" color="text.secondary">No provider yet.</Typography>}
+        {cfg.providers.map((p, i) => (
+          <Box key={p.id} sx={{ py: 0.75, borderTop: i ? '1px solid' : 'none', borderColor: 'divider' }}>
+            <Box sx={{ display: 'flex', justifyContent: 'space-between', gap: 1, alignItems: 'flex-start' }}>
+              <Box sx={{ minWidth: 0 }}>
+                <Typography variant="body2" fontWeight={650} noWrap>{p.name}{p.isBackup ? ' (backup)' : ''}</Typography>
+                <Typography variant="caption" color="text.secondary" noWrap>
+                  {p.host}:{p.port} · {p.maxConnections} conn{p.tls ? ' · TLS' : ''}
                 </Typography>
-              )}
-            </Box>
-          ))}
-          {cfg.providers.length === 0 && <Typography color="text.secondary">No provider yet.</Typography>}
-          <form onSubmit={(e) => { e.preventDefault(); const f = e.currentTarget; void saveProvider(f).then(() => f.reset()); }}>
-            <Typography variant="body2" sx={{ mt: 2, mb: 1, fontWeight: 700 }}>Add a provider</Typography>
-            <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' }, gap: 1 }}>
-              <TextField size="small" name="name" label="Name (optional)" autoComplete="off" />
-              <TextField size="small" name="host" label="Host" placeholder="news.provider.com" autoComplete="off" required />
-              <TextField size="small" name="port" label="Port" type="number" defaultValue={563} />
-              <TextField size="small" name="username" label="Username" autoComplete="off" />
-              <TextField size="small" name="password" label="Password" type="password" autoComplete="new-password" />
-              <TextField size="small" name="maxConnections" label="Connections" type="number" defaultValue={20} />
-              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.85rem' }}>
-                <input type="checkbox" name="tls" defaultChecked /> Use TLS
-              </label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.85rem' }}>
-                <input type="checkbox" name="isBackup" /> Backup only
-              </label>
-            </Box>
-            <Button type="submit" variant="contained" sx={{ mt: 1.5, bgcolor: 'primary.main', color: '#0b1020' }}>Add provider</Button>
-          </form>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardContent>
-          <Typography variant="h2" sx={{ fontSize: '0.74rem', textTransform: 'uppercase', letterSpacing: '0.09em', color: 'text.secondary', mb: 1.5, fontWeight: 700 }}>
-            Indexers
-          </Typography>
-          {cfg.indexers.map((i: Indexer) => (
-            <Box key={i.id} sx={{ py: 1, borderBottom: 1, borderColor: 'divider' }}>
-              <Box sx={{ display: 'flex', justifyContent: 'space-between', gap: 1 }}>
-                <Box>
-                  <Typography fontWeight={650}>{i.name}</Typography>
-                  <Typography variant="body2" color="text.secondary">{i.url}</Typography>
-                </Box>
-                <Stack direction="row" spacing={1}>
-                  <ButtonBase onClick={() => void test('indexer', i.id)}>Test</ButtonBase>
-                  <ButtonBase onClick={() => void del('indexer', i.id)}>Remove</ButtonBase>
-                </Stack>
               </Box>
-              {testStatus[`indexer:${i.id}`] && (
-                <Typography
-                  variant="body2"
-                  color={testStatus[`indexer:${i.id}`].state === 'err' ? 'error' : testStatus[`indexer:${i.id}`].state === 'ok' ? 'secondary' : 'text.secondary'}
-                  sx={{ mt: 0.5, overflowWrap: 'anywhere' }}
-                >
-                  {testStatus[`indexer:${i.id}`].text}
-                </Typography>
-              )}
+              <Stack direction="row" spacing={0.5}>
+                <ButtonBase onClick={() => void test('provider', p.id)} sx={{ fontSize: '0.74rem', fontWeight: 650, color: 'primary.main' }}>Test</ButtonBase>
+                <ButtonBase onClick={() => void del('provider', p.id)} sx={{ fontSize: '0.74rem', color: 'text.secondary' }}>Remove</ButtonBase>
+              </Stack>
             </Box>
-          ))}
-          <form onSubmit={(e) => { e.preventDefault(); const f = e.currentTarget; void saveIndexer(f).then(() => f.reset()); }}>
-            <Typography variant="body2" sx={{ mt: 2, mb: 1, fontWeight: 700 }}>Add an indexer</Typography>
-            <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' }, gap: 1 }}>
-              <TextField size="small" name="name" label="Name (optional)" />
-              <TextField size="small" name="url" label="URL" placeholder="https://indexer.example" type="url" autoComplete="off" required />
-              <TextField size="small" name="apiKey" label="API key" type="password" autoComplete="off" sx={{ gridColumn: '1 / -1' }} />
-            </Box>
-            <Button type="submit" variant="contained" sx={{ mt: 1.5, bgcolor: 'primary.main', color: '#0b1020' }}>Add indexer</Button>
-          </form>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardContent>
-          <Typography variant="h2" sx={{ fontSize: '0.74rem', textTransform: 'uppercase', letterSpacing: '0.09em', color: 'text.secondary', mb: 1.5, fontWeight: 700 }}>
-            Addon results
-          </Typography>
-          <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 2 }}>
-            <TextField id="maxSize" type="number" value={maxSizeGB} onChange={(e) => setMaxSizeGB(e.target.value)} label="Largest file in GB, 0 for no limit" />
-            <TextField id="maxRes" type="number" value={maxResults} onChange={(e) => setMaxResults(e.target.value)} label="Streams per title" />
+            <TestBadge s={testStatus[`provider:${p.id}`]} />
           </Box>
-          <Button variant="contained" sx={{ mt: 2, bgcolor: 'primary.main', color: '#0b1020' }} onClick={() => void saveSettings()}>
-            Save
-          </Button>
-        </CardContent>
-      </Card>
+        ))}
 
-      {msg && <Typography>{msg}</Typography>}
-      {formErr && <Typography color="error">{formErr}</Typography>}
+        <Box sx={{ borderTop: '1px solid', borderColor: 'divider', pt: 1.25, mt: 1.25 }}>
+          <Typography variant="subtitle2" sx={{ mb: 1 }}>Add a provider</Typography>
+          <Box className="grid-2xs">
+            <TextField label="Name" value={prov.name} onChange={(e) => setProv({ ...prov, name: e.target.value })} />
+            <TextField label="Host" placeholder="news.provider.com" value={prov.host} onChange={(e) => setProv({ ...prov, host: e.target.value })} />
+            <TextField label="Port" type="number" value={prov.port} onChange={(e) => setProv({ ...prov, port: e.target.value })} />
+            <TextField label="Connections" type="number" value={prov.maxConnections} onChange={(e) => setProv({ ...prov, maxConnections: e.target.value })} />
+            <TextField label="Username" value={prov.username} onChange={(e) => setProv({ ...prov, username: e.target.value })} />
+            <TextField label="Password" type="password" value={prov.password} onChange={(e) => setProv({ ...prov, password: e.target.value })} />
+          </Box>
+          <Stack direction="row" spacing={1} sx={{ mt: 1, flexWrap: 'wrap', alignItems: 'center' }}>
+            <FormControlLabel sx={{ m: 0 }} control={<Checkbox size="small" checked={prov.tls} onChange={(e) => setProv({ ...prov, tls: e.target.checked })} />} label={<Typography variant="caption">Use TLS</Typography>} />
+            <FormControlLabel sx={{ m: 0 }} control={<Checkbox size="small" checked={prov.isBackup} onChange={(e) => setProv({ ...prov, isBackup: e.target.checked })} />} label={<Typography variant="caption">Backup only</Typography>} />
+            <Button variant="contained" onClick={() => void addProvider()} sx={{ ml: 'auto' }}>Add provider</Button>
+          </Stack>
+        </Box>
+      </CardContent></Card>
+
+      {/* Indexers */}
+      <SectionTitle>Indexers</SectionTitle>
+      <Card><CardContent sx={{ p: 1.25, '&:last-child': { pb: 1.25 } }}>
+        <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 1 }}>
+          Any Newznab indexer, incl. NZBHydra2, Prowlarr, most direct indexers.
+        </Typography>
+        {cfg.indexers.length === 0 && <Typography variant="body2" color="text.secondary">No indexer yet.</Typography>}
+        {cfg.indexers.map((i: Indexer, n: number) => (
+          <Box key={i.id} sx={{ py: 0.75, borderTop: n ? '1px solid' : 'none', borderColor: 'divider' }}>
+            <Box sx={{ display: 'flex', justifyContent: 'space-between', gap: 1, alignItems: 'flex-start' }}>
+              <Box sx={{ minWidth: 0 }}>
+                <Typography variant="body2" fontWeight={650} noWrap>{i.name}</Typography>
+                <Typography variant="caption" color="text.secondary" noWrap>{i.url}</Typography>
+              </Box>
+              <Stack direction="row" spacing={0.5}>
+                <ButtonBase onClick={() => void test('indexer', i.id)} sx={{ fontSize: '0.74rem', fontWeight: 650, color: 'primary.main' }}>Test</ButtonBase>
+                <ButtonBase onClick={() => void del('indexer', i.id)} sx={{ fontSize: '0.74rem', color: 'text.secondary' }}>Remove</ButtonBase>
+              </Stack>
+            </Box>
+            <TestBadge s={testStatus[`indexer:${i.id}`]} />
+          </Box>
+        ))}
+
+        <Box sx={{ borderTop: '1px solid', borderColor: 'divider', pt: 1.25, mt: 1.25 }}>
+          <Typography variant="subtitle2" sx={{ mb: 1 }}>Add an indexer</Typography>
+          <Box className="grid-2xs">
+            <TextField label="Name" value={idx.name} onChange={(e) => setIdx({ ...idx, name: e.target.value })} />
+            <TextField label="URL" type="url" placeholder="https://indexer.example" value={idx.url} onChange={(e) => setIdx({ ...idx, url: e.target.value })} />
+            <TextField label="API key" type="password" value={idx.apiKey} onChange={(e) => setIdx({ ...idx, apiKey: e.target.value })} sx={{ gridColumn: '1 / -1' }} />
+          </Box>
+          <Button variant="contained" onClick={() => void addIndexer()} sx={{ mt: 1 }}>Add indexer</Button>
+        </Box>
+      </CardContent></Card>
+
+      {/* Addon results */}
+      <SectionTitle>Addon results</SectionTitle>
+      <Card><CardContent sx={{ p: 1.25, '&:last-child': { pb: 1.25 } }}>
+        <Box className="grid-2xs">
+          <TextField label="Largest file in GB, 0 for no limit" type="number" value={maxSizeGB} onChange={(e) => setMaxSizeGB(e.target.value)} />
+          <TextField label="Streams per title" type="number" value={maxResults} onChange={(e) => setMaxResults(e.target.value)} />
+        </Box>
+        <Button variant="contained" onClick={() => void saveSettings()} sx={{ mt: 1 }}>Save</Button>
+      </CardContent></Card>
     </Stack>
   );
 }
