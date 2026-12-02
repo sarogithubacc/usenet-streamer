@@ -28,7 +28,7 @@ html{
   -webkit-tap-highlight-color:transparent;
 }
 body{
-  margin:0 auto; max-width:720px; min-height:100dvh;
+  margin:0 auto; max-width:760px; min-height:100dvh;
   padding:18px 16px calc(36px + env(safe-area-inset-bottom));
 }
 h1{font-size:clamp(1.55rem,7vw,2.05rem); line-height:1.08; letter-spacing:-.035em; margin:0; font-weight:750}
@@ -38,7 +38,7 @@ a{color:var(--accent); text-underline-offset:2px}
 
 /* header + tabs */
 .top{display:flex; flex-direction:column; gap:16px; padding:4px 0 6px}
-.tabs{display:grid; grid-template-columns:1fr 1fr; gap:5px; padding:5px;
+.tabs{display:grid; grid-template-columns:repeat(3,1fr); gap:5px; padding:5px;
   background:var(--surface); border:1px solid var(--line); border-radius:999px}
 .tabs button{background:transparent; color:var(--muted); border-radius:999px; min-height:42px; font-weight:650; font-size:.92rem}
 .tabs button[aria-pressed=true]{background:var(--accent); color:#0b1020; box-shadow:0 3px 16px rgba(124,156,255,.32)}
@@ -53,14 +53,20 @@ details.card>summary{list-style:none; cursor:pointer; min-height:52px; padding:1
 details.card>summary::-webkit-details-marker{display:none}
 details.card>summary::after{content:"+"; color:var(--muted); font-size:1.25rem; line-height:1; font-weight:400}
 details.card[open]>summary::after{content:"\2013"}
+details.card>summary::after{content:"\00B7"}
+details.card[open]>summary::after{content:"\2013"}
+details.card>summary{border-bottom:1px solid var(--line); text-align:left}
+details.card[open]>summary{border-bottom:0}
+details.card>summary::-webkit-details-marker{display:none}
+details.card>summary::after{content:"+\A0"; color:var(--muted); font-size:1.25rem; line-height:1}
+details.card[open]>summary::after{content:"\2013"}
 details.card>form{padding:0 16px 16px}
-details.card[open]>summary{border-bottom:1px solid var(--line)}
 
 /* controls */
 button{
   font:inherit; font-weight:650; border:0; border-radius:12px; min-height:46px;
-  padding:0 18px; background:var(--accent); color:#0b1020; cursor:pointer;
-  min-width:0; transition:filter .15s ease, transform .05s ease;
+  padding:0 18px; background:var(--accent); color:#0b1020; cursor:pointer; min-width:0;
+  transition:filter .15s ease, transform .05s ease;
 }
 button:hover{filter:brightness(1.06)}
 button:active{transform:translateY(1px)}
@@ -128,6 +134,21 @@ video{display:block; width:100%; aspect-ratio:16/9; background:#000; border-radi
 #player .row{display:grid; grid-template-columns:1fr 1fr; gap:8px}
 #player .note{margin:10px 2px 0; font-size:.76rem; color:var(--muted); line-height:1.4}
 
+/* stats */
+.statgrid{display:grid; grid-template-columns:1fr 1fr; gap:10px}
+.stat{background:var(--surface); border:1px solid var(--line); border-radius:14px; padding:12px; box-shadow:var(--shadow)}
+.stat .k{font-size:.68rem; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); font-weight:700}
+.stat .v{font-size:clamp(1.3rem,6vw,1.7rem); font-weight:750; margin-top:4px; font-variant-numeric:tabular-nums; letter-spacing:-.02em}
+.stat .s{font-size:.72rem; color:var(--muted); margin-top:2px}
+.stat.hero{background:linear-gradient(160deg,#18233c,#141b29); border-color:var(--line-2)}
+.stat .v.ok{color:var(--ok)} .stat .v.bad{color:var(--bad)} .stat .v.muted{color:var(--muted)}
+.progress{height:8px; border-radius:99px; background:var(--surface-2); border:1px solid var(--line); overflow:hidden}
+.progress>div{height:100%; background:var(--accent); border-radius:99px; transition:width .4s linear}
+.progress.ok>div{background:var(--ok)}
+.speedtag{display:inline-flex; align-items:center; gap:6px; font-variant-numeric:tabular-nums; font-weight:700; color:var(--accent)}
+.speedtag .dot{width:8px; height:8px; border-radius:50%; background:var(--ok); box-shadow:0 0 8px var(--ok)}
+.speedtag.idle .dot{background:var(--muted); box-shadow:none}
+
 /* setup layout */
 .addon{display:grid; grid-template-columns:1fr auto; gap:8px}
 .fields{display:grid; grid-template-columns:1fr; gap:10px; margin:12px 0}
@@ -157,12 +178,57 @@ form.stack>p button{width:100%}
     <h1>Usenet Streaming<small>Your Usenet provider, straight to your player</small></h1>
   </div>
   <nav class="tabs" role="group" aria-label="Section">
-    <button id="t-watch" aria-pressed="true">Watch</button>
+    <button id="t-dashboard" aria-pressed="true">Dashboard</button>
+    <button id="t-watch" aria-pressed="false">Watch</button>
     <button id="t-setup" aria-pressed="false">Setup</button>
   </nav>
 </header>
 
-<main id="watch">
+<main id="dashboard">
+  <div id="dmsg" class="msg" role="status" aria-live="polite"></div>
+
+  <section class="card" aria-label="Live network stats">
+    <h2>Live network</h2>
+    <div class="statgrid" id="stats-grid">
+      <div class="stat hero">
+        <div class="k">Active streams</div>
+        <div class="v" id="st-active">0</div>
+        <div class="s">read streams serving right now</div>
+      </div>
+      <div class="stat hero">
+        <div class="k">Current speed</div>
+        <div class="v" id="st-speed"><span class="speedtag" id="st-speedtag"><span class="dot"></span>0 MB/s</span></div>
+        <div class="s">downloading now</div>
+      </div>
+      <div class="stat">
+        <div class="k">Peak speed</div>
+        <div class="v" id="st-peak">0 MB/s</div>
+        <div class="s">highest observed</div>
+      </div>
+      <div class="stat">
+        <div class="k">Last minute</div>
+        <div class="v" id="st-last">0 MB/s</div>
+        <div class="s">avg throughput, trailing 60s</div>
+      </div>
+    </div>
+    <p class="msg" id="st-articles"></p>
+    <p class="msg" id="st-errors"></p>
+  </section>
+
+  <h2>Now streaming</h2>
+  <section class="card" id="nowcard">
+    <ul id="now" class="list"></ul>
+    <p id="nowempty" class="msg">Nothing is playing right now. Start something from Watch.</p>
+  </section>
+
+  <h2>Recent</h2>
+  <section class="card">
+    <ul id="recent" class="list"></ul>
+    <p class="msg hide" id="rh-empty">No recent plays yet.</p>
+  </section>
+</main>
+
+<main id="watch" class="hide">
   <section class="card" aria-label="Find something to watch">
     <div class="modes" role="group" aria-label="Source">
       <button id="m-search" aria-pressed="true">Search</button>
@@ -191,9 +257,6 @@ form.stack>p button{width:100%}
   </section>
 
   <ul id="results" class="list"></ul>
-
-  <h2 id="rh" class="hide">Recent</h2>
-  <ul id="recent" class="list"></ul>
 </main>
 
 <main id="setup" class="hide">
@@ -263,6 +326,9 @@ const withKey = (u) => KEY ? u + (u.includes('?') ? '&' : '?') + 'key=' + encode
 const say = (t, err) => { $('msg').textContent = t || ''; $('msg').className = 'msg' + (err ? ' err' : ''); };
 const size = (b) => b >= 2**30 ? (b/2**30).toFixed(2)+' GB' : (b/2**20).toFixed(0)+' MB';
 const age = (d) => d < 1 ? 'today' : d < 60 ? d+' d old' : d < 730 ? Math.round(d/30)+' mo old' : Math.round(d/365)+' y old';
+const mbps = (b) => (b / 1048576).toFixed(2) + ' MB/s';
+const kbps = (b) => (b / 1024).toFixed(1) + ' KB/s';
+const speedLabel = (b) => b > 1024 ? mbps(b) : kbps(b);
 
 let keyWait;
 function ensureKey() {
@@ -279,8 +345,6 @@ async function api(path, body) {
   const attempt = async () => { const key = KEY; return { key, r: await fetch(withKey(path), opts) }; };
   let { key, r } = await attempt();
   if (r.status === 401) {
-    // Only discard the key this request actually used (avoids two concurrent
-    // 401s clobbering a freshly entered key).
     if (KEY === key) { KEY = null; try { localStorage.removeItem('key'); } catch {} }
     await ensureKey();
     ({ r } = await attempt());
@@ -296,6 +360,17 @@ function mode(m) {
   $('m-search').setAttribute('aria-pressed', s); $('m-nzb').setAttribute('aria-pressed', !s);
 }
 $('m-search').onclick = () => mode('search'); $('m-nzb').onclick = () => mode('nzb');
+$('f-search').onsubmit = async (e) => {
+  e.preventDefault(); say('Searching…'); $('results').replaceChildren();
+  try {
+    const list = await api('/api/search?q=' + encodeURIComponent($('q').value));
+    if (!list.length) return say('No Usenet results. Try fewer words or a different quality tag.');
+    say(list.length + ' results');
+    rows($('results'), list, (li, r) => row(li, { title: r.title, size: size(r.size), meta: [r.indexer, age(r.age)],
+      play: (ev) => play(r.nzb, ev.target) }));
+  } catch (err) { say(err.message, true); }
+};
+$('f-nzb').onsubmit = (e) => { e.preventDefault(); play($('nzb').value, e.submitter); };
 
 function rows(el, items, render) {
   el.replaceChildren(...items.map((it) => {
@@ -334,18 +409,6 @@ async function play(nzb, btn) {
 }
 $('copy').onclick = async () => { try { await navigator.clipboard.writeText(current); say('Link copied'); } catch { prompt('Copy this link', current); } };
 
-$('f-search').onsubmit = async (e) => {
-  e.preventDefault(); say('Searching…'); $('results').replaceChildren();
-  try {
-    const list = await api('/api/search?q=' + encodeURIComponent($('q').value));
-    if (!list.length) return say('No Usenet results. Try fewer words or a different quality tag.');
-    say(list.length + ' results');
-    rows($('results'), list, (li, r) => row(li, { title: r.title, size: size(r.size), meta: [r.indexer, age(r.age)],
-      play: (ev) => play(r.nzb, ev.target) }));
-  } catch (err) { say(err.message, true); }
-};
-$('f-nzb').onsubmit = (e) => { e.preventDefault(); play($('nzb').value, e.submitter); };
-
 async function recent() {
   try {
     const list = await api('/api/sessions');
@@ -353,16 +416,70 @@ async function recent() {
     rows($('recent'), list, (li, s) => row(li, { title: s.filename, size: size(s.size), meta: ['Ready to resume'], play: () => show(s) }));
   } catch {}
 }
-recent();
+
+// ---- Dashboard ----
+let STATS = null;
+async function loadStats() {
+  try { STATS = await api('/api/stats'); renderStats(); }
+  catch (e) { /* dashboard-only failure; watch still works */ }
+}
+function renderStats() {
+  const t = STATS?.tiles;
+  if (t) {
+    $('st-active').textContent = t.activeStreams;
+    const tag = $('st-speedtag');
+    const spd = Math.round(t.currentBytesPerSec);
+    tag.classList.toggle('idle', spd <= 0);
+    tag.innerHTML = '<span class="dot"></span>' + speedLabel(spd);
+    $('st-speed').textContent = speedLabel(spd);
+    $('st-peak').textContent = speedLabel(Math.round(t.peakBytesPerSec));
+    $('st-last').textContent = speedLabel(Math.round((t.bytesLastMinute || 0) / 60));
+    $('st-articles').textContent = 'Articles fetched (last 60s): ' + (t.articlesLastMinute || 0) + '  ·  Errors: ' + (t.errorsLastMinute || 0);
+    if ($('st-errors')) $('st-errors').textContent = 'Errors (last 60s): ' + (t.errorsLastMinute || 0);
+  }
+  const streams = STATS?.streams ?? [];
+  const now = $('now');
+  now.replaceChildren();
+  for (const s of streams) {
+    const li = document.createElement('li');
+    const pct = s.size > 0 ? Math.min(100, (s.bytesServed / s.size) * 100) : 0;
+    const pctTxt = (s.size > 0 ? pct.toFixed(1) : '0') + '%';
+    const bar = document.createElement('div');
+    bar.className = 'progress';
+    bar.innerHTML = '<div style="width:' + Math.max(0, Math.min(100, pct)) + '%"></div>';
+    const acts = document.createElement('div'); acts.className = 'acts';
+    const open = document.createElement('button'); open.textContent = 'Play'; open.onclick = () => openStream(s); acts.append(open);
+    const meta = document.createElement('div'); meta.className = 'm';
+    for (const x of ['Live', speedLabel(s.bytesPerSec), pctTxt]) { const sp = document.createElement('span'); sp.textContent = x; meta.append(sp); }
+    const msg = document.createElement('div'); msg.className = 'rowmsg';
+    msg.textContent = 'Serving ' + s.bytesServed + ' / ' + s.size + ' bytes';
+    msg.append(bar);
+    li.append(
+      Object.assign(document.createElement('div'), { className: 't', textContent: s.filename || 'Stream' }),
+      meta,
+      Object.assign(document.createElement('div'), { className: 's', textContent: size(s.size) }),
+      acts,
+      msg
+    );
+    now.append(li);
+  }
+  $('nowempty').classList.toggle('hide', streams.length > 0);
+}
+function openStream(s) {
+  const abs = location.origin + withKey('/stream/' + s.nzbHash + '/' + encodeURIComponent(s.filename || ''));
+  current = abs;
+  $('pname').textContent = s.filename;
+  $('v').src = abs;
+  $('player').classList.add('on');
+  $('player').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  $('v').play().catch(() => {});
+  $('vlc').onclick = () => { location.href = 'vlc://' + abs; };
+  say('');
+}
 
 // ---- Setup ----
 const el = (tag, cls, text) => Object.assign(document.createElement(tag), { className: cls || '', textContent: text || '' });
 const sm = (t, err) => { $('smsg').textContent = t || ''; $('smsg').className = 'msg' + (err ? ' err' : ''); };
-function tab(t) {
-  for (const x of ['watch', 'setup']) { $(x).classList.toggle('hide', x !== t); $('t-' + x).setAttribute('aria-pressed', x === t); }
-  if (t === 'setup') loadCfg();
-}
-$('t-watch').onclick = () => tab('watch'); $('t-setup').onclick = () => tab('setup');
 
 function srow(li, title, sub, actions) {
   const a = el('div', 'acts');
@@ -399,18 +516,30 @@ async function del(kind, id, name) {
   if (!confirm('Remove ' + name + '?')) return;
   try { CFG = { ...CFG, ...(await api('/api/delete', { kind, id })) }; draw(); sm('Removed'); } catch (e) { sm(e.message, true); }
 }
-async function submit(form, kind, done) {
+function submit(form, kind, done) {
   const item = {};
   for (const [k, v] of new FormData(form)) item[k] = v;
   for (const c of form.querySelectorAll('input[type=checkbox]')) item[c.name] = c.checked;
-  try { CFG = { ...CFG, ...(await api('/api/save', { kind, item })) }; draw(); sm(done); form.reset(); draw(); }
-  catch (e) { sm(e.message, true); }
+  api('/api/save', { kind, item }).then((c) => { CFG = c; draw(); sm(done); form.reset(); draw(); }).catch((e) => sm(e.message, true));
 }
 $('f-prov').onsubmit = (e) => { e.preventDefault(); submit(e.target, 'provider', 'Provider added. Press Test to check the login.'); };
 $('f-idx').onsubmit = (e) => { e.preventDefault(); submit(e.target, 'indexer', 'Indexer added. Press Test to check the key.'); };
 $('f-prefs').onsubmit = (e) => { e.preventDefault(); submit(e.target, 'settings', 'Saved'); };
 $('copyaddon').onclick = async () => { try { await navigator.clipboard.writeText($('addon').value); sm('Addon link copied'); } catch { $('addon').select(); } };
 // first visit with nothing configured: start in Setup
+api('/api/config').then((c) => { if (!c.providers.length) tab('setup'); }).catch(() => {});
+
+// ---- tab switching ----
+function tab(t) {
+  for (const x of ['dashboard', 'watch', 'setup']) { $(x).classList.toggle('hide', x !== t); $('t-' + x).setAttribute('aria-pressed', x === t); }
+  if (t === 'setup') loadCfg();
+  if (t === 'dashboard') { loadStats(); }
+}
+$('t-dashboard').onclick = () => tab('dashboard');
+$('t-watch').onclick = () => tab('watch');
+$('t-setup').onclick = () => tab('setup');
+
+setInterval(() => { if (!$('dashboard').classList.contains('hide')) loadStats(); }, 2000);
 api('/api/config').then((c) => { if (!c.providers.length) tab('setup'); }).catch(() => {});
 </script>
 </body>

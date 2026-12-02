@@ -414,6 +414,11 @@ if (fbLoc) {
 }
 const directDead = await fetch(`${base}/play?nzb=${encodeURIComponent(deadUrl)}&key=k`, { redirect: 'manual' });
 check('blocklisted release is refused without re-opening', directDead.status === 422);
+// Live stats endpoint backing the dashboard.
+const stats = await (await fetch(`${base}/api/stats?key=k`)).json();
+check('api stats returns tiles', stats.tiles && typeof stats.tiles.currentBytesPerSec === 'number' && typeof stats.tiles.activeStreams === 'number');
+check('api stats lists live streams', Array.isArray(stats.streams));
+check('api stats lists providers', Array.isArray(stats.providers));
 console.log('NNTP BODY commands issued:', bodyCount);
 console.log(fails ? `${fails} FAILED` : 'ALL PASSED');
 process.exit(fails ? 1 : 0);

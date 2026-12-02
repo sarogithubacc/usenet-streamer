@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import net from 'node:net';
 import tls from 'node:tls';
+import { Readable } from 'node:stream';
 import crypto from 'node:crypto';
 import { URL } from 'node:url';
 import { cfg, save, publicCfg, dataDir, type Prov, type Idx } from './config.js';
@@ -31,6 +32,7 @@ import {
 } from './usenet/pool/archive-adapter.js';
 import { extensionForFormat } from './usenet/pool/file-type.js';
 import { wrapMatroskaHoleFill } from './usenet/ebml/hole-fill-transform.js';
+import { trackSeekableStream } from './usenet/pool/tracked-stream.js';
 import { definitiveLossKind } from './usenet/nntp/errors.js';
 import { NotStreamableError, ArchiveEncryptedError, ArchiveBadPasswordError } from './usenet/pool/archive/errors.js';
 import { NzbScanError } from './usenet/nzb/scan.js';
@@ -89,6 +91,8 @@ interface Session {
   cachedLayout?: boolean;
 }
 const sessions = new Map<string, Session>();
+/** Live reader registry backing the idle reaper (stream ids → Readable). */
+const liveReaders = new Map<number, Readable>();
 
 class HttpError extends Error {
   constructor(message: string, public status: number) { super(message); }
@@ -433,7 +437,8 @@ function serve(req: http.IncomingMessage, res: http.ServerResponse, s: Session) 
 
   const ac = new AbortController();
   res.on('close', () => ac.abort());
-  let rs = s.stream.createReadStream({ start, end }, ac.signal);
+  const tracked = trackSeekableStream(s.stream, getPool().stats, s.nzb.hash, liveReaders);
+  let rs = tracked.createReadStream({ start, end }, ac.signal);
   if (s.matroska) {
     rs = wrapMatroskaHoleFill(rs, {
       startOffset: start,
@@ -609,6 +614,27 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, hits);
     }
     if (p === '/api/sessions') return json(res, 200, [...sessions.values()].sort((a, b) => b.last - a.last).map(info));
+    if (p === '/api/stats') {
+      const stats = getPool().stats;
+      const tiles = stats.live();
+      const streams = stats.liveStreams().map((s) => ({
+        id: s.id,
+        nzbHash: s.nzbHash,
+        filename: s.filename,
+        size: s.size,
+        start: s.start,
+        bytesServed: s.bytesServed,
+        bytesPerSec: s.bytesPerSec,
+        openedAt: s.openedAt,
+      }));
+      const providers = cfg.providers.map((p) => stats.providerNow(p.id));
+      return json(res, 200, {
+        tiles,
+        streams,
+        providers,
+        sessions: [...sessions.values()].sort((a, b) => b.last - a.last).map(info),
+      });
+    }
     if (p === '/api/sessions/close' && req.method === 'POST') {
       const body = await readJson(req).catch(() => ({}));
       const hash = typeof body?.hash === 'string' ? body.hash : '';

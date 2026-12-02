@@ -175,6 +175,8 @@ export class StatsAccumulator {
   /** Per-stream registry for the live "Streams" view. */
   private streams = new Map<number, LiveStreamRecord>();
   private streamSeq = 0;
+  /** Per-provider trailing-byte rate samples for the live dashboard. */
+  private providerRate = new Map<string, { bytes: number; lastAt: number; bytesPerSec: number }>();
 
   record(event: StatsEvent): void {
     const acc = this.get(event.providerId);
@@ -186,6 +188,7 @@ export class StatsAccumulator {
         acc.delta.bytes += event.bytes;
         acc.delta.sumDurationMs += event.durationMs;
         this.liveMeter.record({ bytes: event.bytes, articles: 1 });
+        this.noteProviderRate(event.providerId, event.bytes);
         break;
       case 'latency_sample':
         acc.delta.sumTtfbMs += event.ttfbMs;
@@ -351,6 +354,37 @@ export class StatsAccumulator {
     return this.active;
   }
 
+  /**
+   * Live per-provider view: cumulative counters plus a short-window
+   * instantaneous download rate (bytes over the trailing interval).
+   */
+  providerNow(providerId: string): ProviderStatsSnapshot & {
+    bytesPerSec: number;
+    inFlight: number;
+  } {
+    const acc = this.get(providerId);
+    const snap = this.snapshot().find((s) => s.providerId === providerId);
+    const rate = this.providerRate.get(providerId);
+    let bytesPerSec = 0;
+    if (rate) {
+      const dtMs = Date.now() - rate.lastAt;
+      if (dtMs > 0) bytesPerSec = (rate.bytes / dtMs) * 1000;
+    }
+    return {
+      providerId,
+      segmentsFetched: snap?.segmentsFetched ?? 0,
+      bytesDownloaded: snap?.bytesDownloaded ?? 0,
+      missingSegments: snap?.missingSegments ?? 0,
+      undecodableSegments: snap?.undecodableSegments ?? 0,
+      connectionErrors: snap?.connectionErrors ?? 0,
+      avgLatencyMs: snap?.avgLatencyMs ?? 0,
+      p95LatencyMs: snap?.p95LatencyMs ?? 0,
+      successRate: snap?.successRate ?? 1,
+      bytesPerSec: Math.round(bytesPerSec),
+      inFlight: acc.inFlight,
+    };
+  }
+
   /** Live "now" tiles for the dashboard. */
   live(): LiveTiles {
     return { activeStreams: this.active, ...this.liveMeter.tiles() };
@@ -406,6 +440,25 @@ export class StatsAccumulator {
       this.providers.set(providerId, acc);
     }
     return acc;
+  }
+
+  /** Track a provider's trailing-byte download rate for the live tiles. */
+  private noteProviderRate(providerId: string, bytes: number): void {
+    const now = Date.now();
+    let r = this.providerRate.get(providerId);
+    if (!r) {
+      r = { bytes: 0, lastAt: now, bytesPerSec: 0 };
+      this.providerRate.set(providerId, r);
+    }
+    const dtMs = now - r.lastAt;
+    if (dtMs > 0) {
+      const inst = (r.bytes / dtMs) * 1000;
+      const w = Math.exp(-dtMs / STREAM_RATE_TAU_MS);
+      r.bytesPerSec = r.bytesPerSec * w + inst * (1 - w);
+      r.bytes = 0;
+      r.lastAt = now;
+    }
+    r.bytes += bytes;
   }
 
   snapshot(): ProviderStatsSnapshot[] {

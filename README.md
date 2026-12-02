@@ -18,6 +18,7 @@ Settings live in the `data` volume (`/data/config.json`, also the segment cache)
 - Raw numeric-split videos (`Movie.mkv.001..NNN`) joined into one seekable stream; obfuscated plain videos identified by container magic.
 - PAR2 FileDescription recovery for obfuscated filenames and volume sets (no Reed-Solomon repair).
 - Archive layouts and confirmed damage holes are cached, so replays skip header re-parsing and known-dead articles.
+- Live dashboard: in-flight stream stats, download speed (current/peak/throughput) and per-provider counters via `/api/stats`.
 - Newznab indexers (NZBHydra2, Prowlarr and most direct indexers).
 - Multiple NNTP providers with backup/failover, dead-release blocklisting, and candidate failover.
 - HTTP Range playback, Stremio addon endpoints, and Setup/Test UI.

@@ -67,6 +67,8 @@ const MISS_CACHE_MAX = 16_384;
 export class MultiProviderPool {
   private fetcher: SegmentFetcher;
   private globalDownloads: PrioritySemaphore;
+  /** In-process stats sink feeding the dashboard (live tiles + streams). */
+  readonly stats: StatsAccumulator;
   /** Single-flight coordinator for shared (arena-backed) segment fetches. */
   private sharedInflight = new Map<string, SharedFlight>();
   /**
@@ -155,12 +157,13 @@ export class MultiProviderPool {
     providers: ProviderConfig[],
     opts: EngineOptions,
     private cache: SegmentCache,
-    stats: StatsAccumulator
+    statsAcc: StatsAccumulator
   ) {
     // The fetcher owns the connection pools + failover + decode; the engine's
     // StatsAccumulator is its (in-process) stats sink.
-    this.fetcher = new LocalSegmentFetcher(providers, opts, stats);
+    this.fetcher = new LocalSegmentFetcher(providers, opts, statsAcc);
     this.slotBank = new SlotBank((3 * opts.prefetchSegments + 16) * (1 << 20));
+    this.stats = statsAcc;
 
     // The global download budget is a HARD ceiling on concurrent in-flight
     // BODY/ARTICLE downloads. It is auto-sized (in buildUsenetEngineOptions) to
