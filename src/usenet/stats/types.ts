@@ -71,6 +71,22 @@ export interface LiveStreamInfo {
 }
 
 /**
+ * Cumulative counters for this engine process lifetime, for the dashboard's
+ * bandwidth card. In-memory only: they reset on restart (unlike the provider
+ * snapshot counters, which are also process-lifetime but per-provider).
+ */
+export interface LifetimeTotals {
+  /** Decoded article bytes fetched from providers. */
+  bytesDownloaded: number;
+  /** Bytes pushed to players (across all streams). */
+  bytesServed: number;
+  /** Read streams opened since start. */
+  streamsOpened: number;
+  /** Epoch ms when this accumulator was created. */
+  startedAt: number;
+}
+
+/**
  * Per-provider counters accumulated since the last DB drain. Flushed by the
  * rollup task into the hourly metrics table, then zeroed.
  */

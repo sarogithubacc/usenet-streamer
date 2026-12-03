@@ -1,4 +1,5 @@
 import {
+  LifetimeTotals,
   LiveStreamInfo,
   LiveTiles,
   ProviderMetricDelta,
@@ -177,6 +178,11 @@ export class StatsAccumulator {
   private streamSeq = 0;
   /** Per-provider trailing-byte rate samples for the live dashboard. */
   private providerRate = new Map<string, { bytes: number; lastAt: number; bytesPerSec: number }>();
+  /** Lifetime totals for the bandwidth card (reset on process restart). */
+  private totalBytesDownloaded = 0;
+  private totalBytesServed = 0;
+  private totalStreamsOpened = 0;
+  private readonly startedAt = Date.now();
 
   record(event: StatsEvent): void {
     const acc = this.get(event.providerId);
@@ -187,6 +193,7 @@ export class StatsAccumulator {
         acc.delta.articles++;
         acc.delta.bytes += event.bytes;
         acc.delta.sumDurationMs += event.durationMs;
+        this.totalBytesDownloaded += event.bytes;
         this.liveMeter.record({ bytes: event.bytes, articles: 1 });
         this.noteProviderRate(event.providerId, event.bytes);
         break;
@@ -231,6 +238,7 @@ export class StatsAccumulator {
     start: number;
   }): number {
     this.active++;
+    this.totalStreamsOpened++;
     const id = ++this.streamSeq;
     const now = Date.now();
     this.streams.set(id, {
@@ -256,6 +264,7 @@ export class StatsAccumulator {
     const dtMs = now - s.lastChunkAt;
     s.bytesServed += bytes;
     s.unratedBytes += bytes;
+    this.totalBytesServed += bytes;
     if (dtMs > 0) {
       const instRate = (s.unratedBytes / dtMs) * 1000;
       const w = Math.exp(-dtMs / STREAM_RATE_TAU_MS);
@@ -382,6 +391,16 @@ export class StatsAccumulator {
       successRate: snap?.successRate ?? 1,
       bytesPerSec: Math.round(bytesPerSec),
       inFlight: acc.inFlight,
+    };
+  }
+
+  /** Cumulative process-lifetime totals for the bandwidth card. */
+  totals(): LifetimeTotals {
+    return {
+      bytesDownloaded: this.totalBytesDownloaded,
+      bytesServed: this.totalBytesServed,
+      streamsOpened: this.totalStreamsOpened,
+      startedAt: this.startedAt,
     };
   }
 

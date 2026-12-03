@@ -29,7 +29,8 @@ ui/
    ├─ components/
    │  └─ LiveThroughput.tsx  # rolling MUI X Chart of download speed
    └─ pages/
-      ├─ Dashboard.tsx       # live tiles, now-streaming, recent, throughput
+      ├─ Dashboard.tsx       # live tiles, usenet activity, active streams,
+      │                      # bandwidth, system+version, providers, recent, throughput
       └─ Setup.tsx           # addon, providers, indexers, inline test status
 ```
 
@@ -53,7 +54,7 @@ docker run --rm -v "$PWD:/app" -w /app node:22 \
 ## Backend contract (unchanged)
 
 - Auth: key read from `?key=` or `localStorage`, then appended to every request.
-- `GET /api/stats` → `{ tiles, streams, providers, sessions }`
+- `GET /api/stats` → `{ tiles, streams, providers, sessions, cache, pool, totals, system, version }`
 - `GET /api/config`
 - `POST /api/save`, `POST /api/delete`, `POST /api/test`
 - Playback `/stream/<hash>/<filename>` (+ `key=`); `/play?...` redirect for Stremio.

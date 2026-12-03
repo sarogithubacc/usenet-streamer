@@ -70,6 +70,7 @@ body {
 
 /* grid helpers */
 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .grid-2xs { display: grid; grid-template-columns: 1fr; gap: 8px; }
 @media (min-width: 420px) { .grid-2xs { grid-template-columns: 1fr 1fr; } }
 

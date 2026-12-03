@@ -45,6 +45,65 @@ export interface Stats {
   streams: LiveStream[];
   providers: ProviderStat[];
   sessions: SessionInfo[];
+  cache: CacheStats;
+  pool: PoolStats;
+  totals: LifetimeTotals;
+  system: SystemStats;
+  version: VersionInfo;
+}
+
+export interface CacheStats {
+  hits: number;
+  misses: number;
+  hitRate: number;
+  diskBytes: number;
+  diskCount: number;
+  diskHits: number;
+  arenaBytes?: number;
+  arenaEntries?: number;
+  arenaPinned?: number;
+  arenaEvictions?: number;
+}
+
+export interface PoolStats {
+  providerCount: number;
+  globalDownloadsInUse: number;
+  globalDownloadMax: number;
+  globalDownloadsOnWire: number;
+  globalDownloadsWaiting: number;
+}
+
+export interface LifetimeTotals {
+  bytesDownloaded: number;
+  bytesServed: number;
+  streamsOpened: number;
+  startedAt: number;
+}
+
+export interface SystemStats {
+  cpu: {
+    systemPercent: number;
+    processPercent: number;
+    cores: number;
+    load1: number;
+    load5: number;
+    load15: number;
+  };
+  memory: { total: number; free: number; used: number };
+  process: {
+    rss: number;
+    heapUsed: number;
+    heapTotal: number;
+    uptimeSec: number;
+    pid: number;
+  };
+}
+
+export interface VersionInfo {
+  app: string;
+  node: string;
+  platform: string;
+  arch: string;
 }
 
 export interface Provider {

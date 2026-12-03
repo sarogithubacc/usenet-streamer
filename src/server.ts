@@ -13,6 +13,7 @@ import { DEFAULT_ENGINE_OPTIONS, type ProviderConfig } from './usenet/types.js';
 import { MultiProviderPool } from './usenet/pool/multi-provider-pool.js';
 import { SegmentCache } from './usenet/pool/segment-cache.js';
 import { StatsAccumulator } from './usenet/stats/accumulator.js';
+import { systemStats, versionInfo } from './system-stats.js';
 import { FileStream } from './usenet/pool/file-stream.js';
 import { parseNzb } from './usenet/nzb/parse.js';
 import {
@@ -659,7 +660,8 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === '/api/sessions') return json(res, 200, [...sessions.values()].sort((a, b) => b.last - a.last).map(info));
     if (p === '/api/stats') {
-      const stats = getPool().stats;
+      const currentPool = getPool();
+      const stats = currentPool.stats;
       const tiles = stats.live();
       const streams = stats.liveStreams().map((s) => ({
         id: s.id,
@@ -672,11 +674,23 @@ const server = http.createServer(async (req, res) => {
         openedAt: s.openedAt,
       }));
       const providers = cfg.providers.map((p) => stats.providerNow(p.id));
+      const poolInfo = currentPool.poolInfo();
       return json(res, 200, {
         tiles,
         streams,
         providers,
         sessions: [...sessions.values()].sort((a, b) => b.last - a.last).map(info),
+        cache: cache.stats(),
+        pool: {
+          providerCount: poolInfo.providers.length,
+          globalDownloadsInUse: poolInfo.globalDownloadsInUse,
+          globalDownloadMax: poolInfo.globalDownloadMax,
+          globalDownloadsOnWire: poolInfo.globalDownloadsOnWire,
+          globalDownloadsWaiting: poolInfo.globalDownloadsWaiting,
+        },
+        totals: stats.totals(),
+        system: systemStats(),
+        version: versionInfo(),
       });
     }
     if (p === '/api/sessions/close' && req.method === 'POST') {
