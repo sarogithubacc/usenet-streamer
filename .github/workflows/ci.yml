@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      # yencode is a native addon; the e2e needs a 7-Zip binary.
+      - name: Install system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential python3
+          sudo apt-get install -y 7zip || sudo apt-get install -y p7zip-full
+
+      # Keep the native yEnc build portable, matching the production image.
+      - name: Install backend deps
+        run: |
+          npm ci --ignore-scripts
+          sed -i 's/"enable_native_tuning%": 1/"enable_native_tuning%": 0/' node_modules/yencode/binding.gyp
+          npm rebuild yencode
+
+      - name: Type-check backend
+        run: npm run check
+
+      - name: Build backend
+        run: npm run build
+
+      - name: Install + build UI
+        working-directory: ui
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: End-to-end streamer test
+        run: node test/e2e.mjs
+
+      - name: Daily rollup accuracy test
+        run: node test/stats-store.mjs
+
+      - name: No-provider dashboard test
+        run: node test/no-provider.mjs
+
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build production image
+        run: docker build -t usenet-streamer:ci .

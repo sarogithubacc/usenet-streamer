@@ -1,4 +1,5 @@
 import {
+  CacheLookupStats,
   LifetimeTotals,
   LiveStreamInfo,
   LiveTiles,
@@ -182,6 +183,13 @@ export class StatsAccumulator {
   private totalBytesDownloaded = 0;
   private totalBytesServed = 0;
   private totalStreamsOpened = 0;
+  private totalArticles = 0;
+  private totalErrors = 0;
+  /** Logical cache lookups (one per segment attempt, not arena deliveries). */
+  private cacheHits = 0;
+  private cacheMisses = 0;
+  private arenaHits = 0;
+  private diskHits = 0;
   private readonly startedAt = Date.now();
 
   record(event: StatsEvent): void {
@@ -194,6 +202,7 @@ export class StatsAccumulator {
         acc.delta.bytes += event.bytes;
         acc.delta.sumDurationMs += event.durationMs;
         this.totalBytesDownloaded += event.bytes;
+        this.totalArticles++;
         this.liveMeter.record({ bytes: event.bytes, articles: 1 });
         this.noteProviderRate(event.providerId, event.bytes);
         break;
@@ -212,16 +221,19 @@ export class StatsAccumulator {
       case 'segment_missing':
         acc.missingSegments++;
         acc.delta.missing++;
+        this.totalErrors++;
         this.liveMeter.record({ errors: 1 });
         break;
       case 'segment_undecodable':
         acc.undecodableSegments++;
         acc.delta.undecodable++;
+        this.totalErrors++;
         this.liveMeter.record({ errors: 1 });
         break;
       case 'connection_error':
         acc.connectionErrors++;
         acc.delta.errors++;
+        this.totalErrors++;
         this.liveMeter.record({ errors: 1 });
         break;
     }
@@ -400,7 +412,36 @@ export class StatsAccumulator {
       bytesDownloaded: this.totalBytesDownloaded,
       bytesServed: this.totalBytesServed,
       streamsOpened: this.totalStreamsOpened,
+      articles: this.totalArticles,
+      errors: this.totalErrors,
       startedAt: this.startedAt,
+    };
+  }
+
+  /**
+   * Record one logical segment-cache lookup outcome. Arena delivery pins are
+   * deliberately NOT counted by the pool, so hits + misses equals real lookup
+   * attempts and the displayed hit rate is not inflated by the fetch itself.
+   */
+  cacheHit(kind: 'arena' | 'disk'): void {
+    this.cacheHits++;
+    if (kind === 'arena') this.arenaHits++;
+    else this.diskHits++;
+  }
+
+  /** Record a segment-cache lookup that had to fall through to the network. */
+  cacheMiss(): void {
+    this.cacheMisses++;
+  }
+
+  cache(): CacheLookupStats {
+    const total = this.cacheHits + this.cacheMisses;
+    return {
+      hits: this.cacheHits,
+      misses: this.cacheMisses,
+      hitRate: total > 0 ? this.cacheHits / total : 0,
+      arenaHits: this.arenaHits,
+      diskHits: this.diskHits,
     };
   }
 

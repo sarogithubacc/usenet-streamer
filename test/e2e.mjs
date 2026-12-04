@@ -7,6 +7,14 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import yenc from 'yencode';
 
+/** CI images expose 7zz (7zip) or 7z (p7zip); prefer the newer binary. */
+const sevenZip = (() => {
+  for (const cmd of ['7zz', '7z']) {
+    try { execFileSync(cmd, ['--help'], { stdio: 'ignore' }); return cmd; } catch { /* try next */ }
+  }
+  throw new Error('7z/7zz not found; install 7zip or p7zip-full');
+})();
+
 const FILE_SIZE = 2_345_678, PART = 200_000;
 const data = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), crypto.randomBytes(FILE_SIZE - 4)]);
 const nParts = Math.ceil(FILE_SIZE / PART);
@@ -54,7 +62,7 @@ const pairNzbXml = `<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www
 // Real 7z multi-volume archive built at test time (stored video, no password).
 const arcDir = fs.mkdtempSync('/tmp/ms-arc-');
 fs.writeFileSync(path.join(arcDir, 'Feature.mkv'), data);
-execFileSync('7zz', ['a', '-t7z', '-mx0', '-v800k', 'Arc.7z', 'Feature.mkv'], {
+execFileSync(sevenZip, ['a', '-t7z', '-mx0', '-v800k', 'Arc.7z', 'Feature.mkv'], {
   cwd: arcDir,
   stdio: 'ignore',
 });
@@ -147,7 +155,7 @@ const BIG_SIZE = 64 * 1024 * 1024;
 const bigData = Buffer.alloc(BIG_SIZE, 0x5a);
 const bigDir = fs.mkdtempSync('/tmp/ms-bigarc-');
 fs.writeFileSync(path.join(bigDir, 'Feature.mkv'), bigData);
-execFileSync('7zz', ['a', '-t7z', '-mx0', '-v16m', 'Big.7z', 'Feature.mkv'], {
+execFileSync(sevenZip, ['a', '-t7z', '-mx0', '-v16m', 'Big.7z', 'Feature.mkv'], {
   cwd: bigDir,
   stdio: 'ignore',
 });
@@ -273,7 +281,12 @@ const ix = c.indexers[0].id;
 check('indexer test', (await post('/api/test', { kind: 'indexer', id: ix })).message === 'Connected');
 const found = await (await fetch(`${base}/api/search?q=show&key=k`)).json();
 check('search via indexer', found.length === 1 && found[0].size === 2345678 && found[0].indexer === 'mock');
+// Editing keeps the stored secret when the field is left blank.
+const editedIx = await post('/api/save', { kind: 'indexer', item: { id: ix, name: 'mock-renamed', url: 'http://127.0.0.1:11921', apiKey: '' } });
+check('indexer edit keeps stored key', editedIx.indexers[0].id === ix && editedIx.indexers[0].name === 'mock-renamed' && editedIx.indexers[0].hasKey === true && !('apiKey' in editedIx.indexers[0]));
 const pc = await (await fetch(`${base}/api/config?key=k`)).json();
+const editedProv = await post('/api/save', { kind: 'provider', item: { id: pc.providers[0].id, name: pc.providers[0].name, host: pc.providers[0].host, port: pc.providers[0].port, tls: pc.providers[0].tls, username: pc.providers[0].username, maxConnections: pc.providers[0].maxConnections, password: '' } });
+check('provider edit keeps stored password', editedProv.providers[0].id === pc.providers[0].id && editedProv.providers[0].hasPassword === true && !('password' in editedProv.providers[0]));
 check('provider test (fake NNTP)', (await post('/api/test', { kind: 'provider', id: pc.providers[0].id })).ok === true);
 const man = await (await fetch(`${base}/k/manifest.json`)).json();
 check('stremio manifest at /<key>/manifest.json', man.resources[0] === 'stream' && man.idPrefixes[0] === 'tt');
@@ -419,6 +432,14 @@ const stats = await (await fetch(`${base}/api/stats?key=k`)).json();
 check('api stats returns tiles', stats.tiles && typeof stats.tiles.currentBytesPerSec === 'number' && typeof stats.tiles.activeStreams === 'number');
 check('api stats lists live streams', Array.isArray(stats.streams));
 check('api stats lists providers', Array.isArray(stats.providers));
+check('api stats has system/version', stats.system?.cpu?.cores > 0 && !!stats.version?.node);
+check('api stats records lifetime totals', stats.totals?.bytesDownloaded > 0 && stats.totals?.bytesServed > 0);
+check('api stats records logical cache lookups', stats.cache && stats.cache.hits + stats.cache.misses > 0);
+check('api stats has persisted bandwidth', stats.bandwidth && stats.bandwidth.today.downloaded > 0);
+check('api stats reports tracking start', typeof stats.bandwidth.trackedSince === 'string');
+check('api stats lists recent sessions', Array.isArray(stats.sessions) && stats.sessions.length > 0);
+check('api stats has recent logs array', Array.isArray(stats.recentLogs) && stats.recentLogs.length > 0);
+check('api stats reports provider configured', stats.providersConfigured === true);
 console.log('NNTP BODY commands issued:', bodyCount);
 console.log(fails ? `${fails} FAILED` : 'ALL PASSED');
 process.exit(fails ? 1 : 0);

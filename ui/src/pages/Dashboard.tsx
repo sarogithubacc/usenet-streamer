@@ -155,7 +155,7 @@ export default function Dashboard({
     );
   }
 
-  const { tiles, streams, sessions, providers, cache, pool, totals, system, version } = stats;
+  const { tiles, streams, sessions, providers, cache, pool, totals, system, version, bandwidth, recentLogs, providersConfigured } = stats;
   const lastMinuteBps = (tiles.bytesLastMinute || 0) / 60;
   const cacheQueries = cache.hits + cache.misses;
   const memRatio = system.memory.total > 0 ? system.memory.used / system.memory.total : 0;
@@ -163,6 +163,12 @@ export default function Dashboard({
 
   return (
     <Stack spacing={1.5}>
+      {!providersConfigured && (
+        <Alert severity="info" sx={{ py: 0 }}>
+          No Usenet provider is configured yet. Open <b>Setup</b> to add one.
+        </Alert>
+      )}
+
       {/* Live network tiles */}
       <Box>
         <Typography variant="overline" className="section-label" sx={{ px: 0.5 }}>Live network</Typography>
@@ -260,18 +266,24 @@ export default function Dashboard({
         )}
       </Box>
 
-      {/* Bandwidth (process lifetime, not a billing period) */}
+      {/* Bandwidth (persisted daily rollups; calendar month, not "since start") */}
       <Card>
         <CardContent sx={{ p: 1.25, '&:last-child': { pb: 1.25 } }}>
-          <CardHead title="Bandwidth" aside="since start" />
+          <CardHead title="Bandwidth" aside="this month" />
           <Typography sx={{ fontSize: '1.375rem', fontWeight: 700, lineHeight: 1.15, fontVariantNumeric: 'tabular-nums' }}>
-            {fmtBytes(totals.bytesDownloaded)}
+            {fmtBytes(bandwidth.month.downloaded)}
           </Typography>
           <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
-            downloaded from Usenet · {fmtBytes(totals.bytesServed)} served to players
+            downloaded from Usenet · {fmtBytes(bandwidth.month.served)} served to players
           </Typography>
           <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.25, fontVariantNumeric: 'tabular-nums' }}>
-            {fmtBytes(tiles.bytesLastMinute)} in the last minute · up {fmtUptime(system.process.uptimeSec)}
+            Today {fmtBytes(bandwidth.today.downloaded)} · 7d {fmtBytes(bandwidth.last7.downloaded)} · 30d {fmtBytes(bandwidth.last30.downloaded)}
+          </Typography>
+          <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.25, fontVariantNumeric: 'tabular-nums' }}>
+            Since start {fmtBytes(totals.bytesDownloaded)} · {fmtBytes(tiles.bytesLastMinute)} last minute
+          </Typography>
+          <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.25 }}>
+            Daily totals tracked since {bandwidth.trackedSince ?? 'the next snapshot'}
           </Typography>
         </CardContent>
       </Card>
@@ -310,6 +322,45 @@ export default function Dashboard({
           </Typography>
         </CardContent>
       </Card>
+
+      {/* Recent warnings (in-memory ring; aborts filtered) */}
+      <Box>
+        <CardHead title="Recent warnings" aside={`${recentLogs.length}`} />
+        <Card>
+          {recentLogs.length === 0 ? (
+            <CardContent sx={{ p: 1.25, '&:last-child': { pb: 1.25 } }}>
+              <Typography variant="body2" color="text.secondary">No recent warnings.</Typography>
+            </CardContent>
+          ) : (
+            <List dense disablePadding>
+              {recentLogs.map((r, i) => (
+                <ListItem key={r.seq} divider={i < recentLogs.length - 1} sx={{ px: 1.25, py: 0.55 }}>
+                  <Box
+                    sx={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: '50%',
+                      flexShrink: 0,
+                      mr: 1,
+                      bgcolor: r.level === 'error' ? 'error.main' : 'warning.main',
+                    }}
+                  />
+                  <Typography
+                    variant="caption"
+                    component="span"
+                    sx={{ color: 'text.secondary', fontFamily: 'ui-monospace, monospace', mr: 0.75, flexShrink: 0 }}
+                  >
+                    {r.module}
+                  </Typography>
+                  <Typography variant="caption" noWrap title={r.msg} sx={{ minWidth: 0 }}>
+                    {r.msg}
+                  </Typography>
+                </ListItem>
+              ))}
+            </List>
+          )}
+        </Card>
+      </Box>
 
       {/* Per-provider */}
       {providers.length > 0 && (
@@ -353,7 +404,7 @@ export default function Dashboard({
                 <ListItem key={s.hash} divider={i < sessions.length - 1} sx={{ px: 1.25, py: 0.75 }}>
                   <ListItemText
                     primary={<Typography variant="body2" noWrap fontWeight={600}>{s.filename}</Typography>}
-                    secondary={<Typography variant="caption" color="text.secondary" component="span">Ready to resume</Typography>}
+                    secondary={<Typography variant="caption" color="text.secondary" component="span">{s.live ? 'Live now' : 'Previously played'}</Typography>}
                   />
                   <Typography variant="caption" color="text.secondary" sx={{ fontVariantNumeric: 'tabular-nums' }}>{fmtBytes(s.size)}</Typography>
                 </ListItem>

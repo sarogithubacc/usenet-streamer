@@ -28,10 +28,19 @@ export function App() {
           if (!cancelled) setStatsError(e.message);
         });
     void load();
-    const t = window.setInterval(load, 2000);
+    // Poll only while visible: a phone in a pocket should not keep waking the
+    // radio (or the server) every two seconds.
+    const t = window.setInterval(() => {
+      if (!document.hidden) void load();
+    }, 2000);
+    const onVisible = () => {
+      if (!document.hidden) void load();
+    };
+    document.addEventListener('visibilitychange', onVisible);
     return () => {
       cancelled = true;
       window.clearInterval(t);
+      document.removeEventListener('visibilitychange', onVisible);
     };
   }, []);
 

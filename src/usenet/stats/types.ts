@@ -82,8 +82,21 @@ export interface LifetimeTotals {
   bytesServed: number;
   /** Read streams opened since start. */
   streamsOpened: number;
+  /** Successful article fetches since start. */
+  articles: number;
+  /** Article failures (missing, undecodable, connection) since start. */
+  errors: number;
   /** Epoch ms when this accumulator was created. */
   startedAt: number;
+}
+
+/** Logical cache outcome counts (one per segment lookup attempt). */
+export interface CacheLookupStats {
+  hits: number;
+  misses: number;
+  hitRate: number;
+  arenaHits: number;
+  diskHits: number;
 }
 
 /**

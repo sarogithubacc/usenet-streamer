@@ -44,6 +44,8 @@ export default function Setup() {
   const [testStatus, setTestStatus] = useState<Record<string, TestState>>({});
   const [prov, setProv] = useState({ ...emptyProvider });
   const [idx, setIdx] = useState({ name: '', url: '', apiKey: '' });
+  const [editingProvider, setEditingProvider] = useState<string | null>(null);
+  const [editingIndexer, setEditingIndexer] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -73,34 +75,74 @@ export default function Setup() {
 
   const del = async (kind: 'provider' | 'indexer', id: string) => {
     setErr(null);
-    try { setCfg(await apiClient.delete(kind, id)); setMsg('Removed'); }
-    catch (e) { setErr((e as Error).message); }
+    try {
+      setCfg(await apiClient.delete(kind, id));
+      if (kind === 'provider' && editingProvider === id) resetProviderForm();
+      if (kind === 'indexer' && editingIndexer === id) resetIndexerForm();
+      setMsg('Removed');
+    } catch (e) { setErr((e as Error).message); }
   };
 
   if (!cfg) {
     return <Typography variant="body2" color="text.secondary" sx={{ px: 1 }}>Loading setup…</Typography>;
   }
 
-  const addProvider = async () => {
+  const resetProviderForm = () => {
+    setProv({ ...emptyProvider });
+    setEditingProvider(null);
+  };
+
+  const resetIndexerForm = () => {
+    setIdx({ name: '', url: '', apiKey: '' });
+    setEditingIndexer(null);
+  };
+
+  const editProvider = (p: Config['providers'][number]) => {
+    setEditingProvider(p.id);
+    setProv({
+      name: p.name, host: p.host, port: String(p.port),
+      username: p.username ?? '', password: '',
+      maxConnections: String(p.maxConnections), tls: p.tls, isBackup: p.isBackup,
+    });
+    setMsg('');
+    setErr(null);
+  };
+
+  const editIndexer = (i: Indexer) => {
+    setEditingIndexer(i.id);
+    setIdx({ name: i.name, url: i.url, apiKey: '' });
+    setMsg('');
+    setErr(null);
+  };
+
+  const saveProvider = async () => {
     if (!prov.host.trim()) return;
     setErr(null);
     try {
       const next = await apiClient.save('provider', {
+        id: editingProvider ?? undefined,
         name: prov.name, host: prov.host.trim(), port: Number(prov.port) || 563,
         username: prov.username, password: prov.password,
         maxConnections: Math.min(100, Math.max(1, Number(prov.maxConnections) || 20)),
         tls: prov.tls, isBackup: prov.isBackup,
       });
-      setCfg(next); setMsg('Provider added. Press Test to check the login.'); setProv({ ...emptyProvider });
+      setCfg(next);
+      setMsg(editingProvider ? 'Provider updated.' : 'Provider added. Press Test to check the login.');
+      resetProviderForm();
     } catch (e) { setErr((e as Error).message); }
   };
 
-  const addIndexer = async () => {
+  const saveIndexer = async () => {
     if (!/^https?:\/\//.test(idx.url)) { setErr('Indexer URL must start with http:// or https://'); return; }
     setErr(null);
     try {
-      const next = await apiClient.save('indexer', { name: idx.name, url: idx.url.trim(), apiKey: idx.apiKey });
-      setCfg(next); setMsg('Indexer added. Press Test to check the key.'); setIdx({ name: '', url: '', apiKey: '' });
+      const next = await apiClient.save('indexer', {
+        id: editingIndexer ?? undefined,
+        name: idx.name, url: idx.url.trim(), apiKey: idx.apiKey,
+      });
+      setCfg(next);
+      setMsg(editingIndexer ? 'Indexer updated.' : 'Indexer added. Press Test to check the key.');
+      resetIndexerForm();
     } catch (e) { setErr((e as Error).message); }
   };
 
@@ -147,7 +189,8 @@ export default function Setup() {
                   {p.host}:{p.port} · {p.maxConnections} conn{p.tls ? ' · TLS' : ''}
                 </Typography>
               </Box>
-              <Stack direction="row" spacing={0.5}>
+              <Stack direction="row" spacing={0.75} sx={{ flexShrink: 0 }}>
+                <ButtonBase onClick={() => editProvider(p)} sx={{ fontSize: '0.74rem', color: 'text.secondary' }}>Edit</ButtonBase>
                 <ButtonBase onClick={() => void test('provider', p.id)} sx={{ fontSize: '0.74rem', fontWeight: 650, color: 'primary.main' }}>Test</ButtonBase>
                 <ButtonBase onClick={() => void del('provider', p.id)} sx={{ fontSize: '0.74rem', color: 'text.secondary' }}>Remove</ButtonBase>
               </Stack>
@@ -157,19 +200,30 @@ export default function Setup() {
         ))}
 
         <Box sx={{ borderTop: '1px solid', borderColor: 'divider', pt: 1.25, mt: 1.25 }}>
-          <Typography variant="subtitle2" sx={{ mb: 1 }}>Add a provider</Typography>
+          <Typography variant="subtitle2" sx={{ mb: 1 }}>{editingProvider ? 'Edit provider' : 'Add a provider'}</Typography>
           <Box className="grid-2xs">
             <TextField label="Name" value={prov.name} onChange={(e) => setProv({ ...prov, name: e.target.value })} />
             <TextField label="Host" placeholder="news.provider.com" value={prov.host} onChange={(e) => setProv({ ...prov, host: e.target.value })} />
             <TextField label="Port" type="number" value={prov.port} onChange={(e) => setProv({ ...prov, port: e.target.value })} />
             <TextField label="Connections" type="number" value={prov.maxConnections} onChange={(e) => setProv({ ...prov, maxConnections: e.target.value })} />
             <TextField label="Username" value={prov.username} onChange={(e) => setProv({ ...prov, username: e.target.value })} />
-            <TextField label="Password" type="password" value={prov.password} onChange={(e) => setProv({ ...prov, password: e.target.value })} />
+            <TextField
+              label="Password"
+              type="password"
+              value={prov.password}
+              placeholder={editingProvider && cfg.providers.find((p) => p.id === editingProvider)?.hasPassword ? 'unchanged' : ''}
+              onChange={(e) => setProv({ ...prov, password: e.target.value })}
+            />
           </Box>
           <Stack direction="row" spacing={1} sx={{ mt: 1, flexWrap: 'wrap', alignItems: 'center' }}>
             <FormControlLabel sx={{ m: 0 }} control={<Checkbox size="small" checked={prov.tls} onChange={(e) => setProv({ ...prov, tls: e.target.checked })} />} label={<Typography variant="caption">Use TLS</Typography>} />
             <FormControlLabel sx={{ m: 0 }} control={<Checkbox size="small" checked={prov.isBackup} onChange={(e) => setProv({ ...prov, isBackup: e.target.checked })} />} label={<Typography variant="caption">Backup only</Typography>} />
-            <Button variant="contained" onClick={() => void addProvider()} sx={{ ml: 'auto' }}>Add provider</Button>
+            {editingProvider && (
+              <Button variant="text" onClick={resetProviderForm} sx={{ minHeight: 34 }}>Cancel</Button>
+            )}
+            <Button variant="contained" onClick={() => void saveProvider()} sx={{ ml: editingProvider ? 0 : 'auto' }}>
+              {editingProvider ? 'Save changes' : 'Add provider'}
+            </Button>
           </Stack>
         </Box>
       </CardContent></Card>
@@ -188,7 +242,8 @@ export default function Setup() {
                 <Typography variant="body2" fontWeight={650} noWrap>{i.name}</Typography>
                 <Typography variant="caption" color="text.secondary" noWrap>{i.url}</Typography>
               </Box>
-              <Stack direction="row" spacing={0.5}>
+              <Stack direction="row" spacing={0.75} sx={{ flexShrink: 0 }}>
+                <ButtonBase onClick={() => editIndexer(i)} sx={{ fontSize: '0.74rem', color: 'text.secondary' }}>Edit</ButtonBase>
                 <ButtonBase onClick={() => void test('indexer', i.id)} sx={{ fontSize: '0.74rem', fontWeight: 650, color: 'primary.main' }}>Test</ButtonBase>
                 <ButtonBase onClick={() => void del('indexer', i.id)} sx={{ fontSize: '0.74rem', color: 'text.secondary' }}>Remove</ButtonBase>
               </Stack>
@@ -198,13 +253,27 @@ export default function Setup() {
         ))}
 
         <Box sx={{ borderTop: '1px solid', borderColor: 'divider', pt: 1.25, mt: 1.25 }}>
-          <Typography variant="subtitle2" sx={{ mb: 1 }}>Add an indexer</Typography>
+          <Typography variant="subtitle2" sx={{ mb: 1 }}>{editingIndexer ? 'Edit indexer' : 'Add an indexer'}</Typography>
           <Box className="grid-2xs">
             <TextField label="Name" value={idx.name} onChange={(e) => setIdx({ ...idx, name: e.target.value })} />
             <TextField label="URL" type="url" placeholder="https://indexer.example" value={idx.url} onChange={(e) => setIdx({ ...idx, url: e.target.value })} />
-            <TextField label="API key" type="password" value={idx.apiKey} onChange={(e) => setIdx({ ...idx, apiKey: e.target.value })} sx={{ gridColumn: '1 / -1' }} />
+            <TextField
+              label="API key"
+              type="password"
+              value={idx.apiKey}
+              placeholder={editingIndexer && cfg.indexers.find((i) => i.id === editingIndexer)?.hasKey ? 'unchanged' : ''}
+              onChange={(e) => setIdx({ ...idx, apiKey: e.target.value })}
+              sx={{ gridColumn: '1 / -1' }}
+            />
           </Box>
-          <Button variant="contained" onClick={() => void addIndexer()} sx={{ mt: 1 }}>Add indexer</Button>
+          <Stack direction="row" spacing={1} sx={{ mt: 1 }}>
+            {editingIndexer && (
+              <Button variant="text" onClick={resetIndexerForm} sx={{ minHeight: 34 }}>Cancel</Button>
+            )}
+            <Button variant="contained" onClick={() => void saveIndexer()}>
+              {editingIndexer ? 'Save changes' : 'Add indexer'}
+            </Button>
+          </Stack>
         </Box>
       </CardContent></Card>
 

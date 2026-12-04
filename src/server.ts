@@ -5,6 +5,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 import { Readable } from 'node:stream';
 import crypto from 'node:crypto';
+import { brotliCompressSync, gzipSync, constants as zlibConstants } from 'node:zlib';
 import { URL } from 'node:url';
 import { cfg, save, publicCfg, dataDir, type Prov, type Idx } from './config.js';
 import { searchAllDetailed, findStreams, testIndexer, resOf } from './indexers.js';
@@ -14,6 +15,8 @@ import { MultiProviderPool } from './usenet/pool/multi-provider-pool.js';
 import { SegmentCache } from './usenet/pool/segment-cache.js';
 import { StatsAccumulator } from './usenet/stats/accumulator.js';
 import { systemStats, versionInfo } from './system-stats.js';
+import { StatsStore } from './stats-store.js';
+import { recentLogs } from './logging/recent.js';
 import { FileStream } from './usenet/pool/file-stream.js';
 import { parseNzb } from './usenet/nzb/parse.js';
 import {
@@ -55,6 +58,7 @@ const prefetch = Math.min(512, Math.max(1, Math.floor(num(env.PREFETCH, 32))));
 const cacheDir = env.CACHE_DIR ?? path.join(dataDir, 'cache');
 const cache = new SegmentCache({ arenaBytes: 64 * 1024 * 1024, diskBytes: cacheGb * 1024 ** 3,
   diskPath: cacheGb > 0 ? cacheDir : undefined, namespace: 'segments' });
+const statsStore = new StatsStore(path.join(dataDir, 'stats.db'));
 let pool: MultiProviderPool | undefined;
 let options = DEFAULT_ENGINE_OPTIONS;
 
@@ -68,7 +72,50 @@ function getPool(): MultiProviderPool {
     segmentDiskCachePath: cacheGb > 0 ? cacheDir : undefined };
   return (pool = new MultiProviderPool(providers, options, cache, new StatsAccumulator()));
 }
-function resetPool() { pool?.close(); pool = undefined; sessions.clear(); }
+function resetPool() {
+  if (pool) {
+    snapshotStats();
+    pool.close();
+  }
+  pool = undefined;
+  sessions.clear();
+}
+
+/** Fold the current accumulators into the SQLite daily rollup. */
+function snapshotStats(): void {
+  if (!pool) return;
+  const t = pool.stats.totals();
+  const c = pool.stats.cache();
+  statsStore.record({
+    bytesDownloaded: t.bytesDownloaded,
+    bytesServed: t.bytesServed,
+    streamsOpened: t.streamsOpened,
+    articles: t.articles,
+    errors: t.errors,
+    cacheHits: c.hits,
+    cacheMisses: c.misses,
+  });
+}
+
+let lastSnapshotAt = 0;
+/** Persist at most every 5s on dashboard polls, plus on the 30s timer. */
+function maybeSnapshot(force = false): void {
+  const now = Date.now();
+  if (!force && now - lastSnapshotAt < 5_000) return;
+  lastSnapshotAt = now;
+  snapshotStats();
+}
+
+/** Persist a session's display metadata so "Recent" survives restarts. */
+function rememberSession(s: Session): void {
+  statsStore.rememberSession({
+    hash: s.nzb.hash,
+    filename: s.filename,
+    size: s.size,
+    cachedLayout: s.cachedLayout,
+    last: s.last,
+  });
+}
 
 const MIME: Record<string, string> = {
   mkv: 'video/x-matroska', mka: 'audio/x-matroska', mp4: 'video/mp4', m4v: 'video/mp4',
@@ -246,7 +293,7 @@ async function addNzb(nzbUrl: string): Promise<Session> {
   if (!/^https?:\/\//i.test(nzbUrl)) throw new HttpError('NZB link must start with http:// or https://', 400);
   const nzb = await parseNzbCached(nzbUrl);
   const existing = sessions.get(nzb.hash);
-  if (existing) { existing.last = Date.now(); return existing; }
+  if (existing) { existing.last = Date.now(); rememberSession(existing); return existing; }
   const pending = pendingExtractions.get(nzb.hash);
   if (pending) return pending;
 
@@ -313,6 +360,7 @@ async function addNzb(nzbUrl: string): Promise<Session> {
         holeBytes, voidPlan, matroska: isMatroska(joined.filename),
       };
       sessions.set(nzb.hash, s);
+      rememberSession(s);
       logger.info(
         { hash: nzb.hash, file: s.filename, size: s.size },
         'joined numeric-split session opened'
@@ -342,6 +390,7 @@ async function addNzb(nzbUrl: string): Promise<Session> {
           cachedLayout: opened.cached,
         };
         sessions.set(nzb.hash, s);
+        rememberSession(s);
         logger.info(
           { hash: nzb.hash, file: s.filename, size: s.size, cachedLayout: opened.cached },
           'archive session opened'
@@ -408,6 +457,7 @@ async function addNzb(nzbUrl: string): Promise<Session> {
     holeBytes, voidPlan, matroska: isMatroska(filename),
   };
   sessions.set(nzb.hash, s);
+  rememberSession(s);
   logger.info({ hash: nzb.hash, file: s.filename, size: s.size }, 'session opened');
   return s;
 }
@@ -480,13 +530,58 @@ function safeJoin(root: string, rel: string): string | null {
   return out;
 }
 
-function serveStaticFile(res: http.ServerResponse, file: string): boolean {
+/** Text assets worth compressing on the fly (fonts/images are already packed). */
+const COMPRESSIBLE = /^(text\/|application\/(json|javascript)|image\/svg)/;
+/** Compressed bodies keyed by path+mtime+encoding; hashed assets never change. */
+const compressedAssets = new Map<string, Buffer>();
+
+function compressedAsset(file: string, st: fs.Stats, enc: 'br' | 'gzip'): Buffer {
+  const key = `${file}:${st.mtimeMs}:${st.size}:${enc}`;
+  const hit = compressedAssets.get(key);
+  if (hit) return hit;
+  const raw = fs.readFileSync(file);
+  const out =
+    enc === 'br'
+      ? brotliCompressSync(raw, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 5 } })
+      : gzipSync(raw, { level: 6 });
+  if (compressedAssets.size > 64) compressedAssets.clear();
+  compressedAssets.set(key, out);
+  return out;
+}
+
+function serveStaticFile(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  file: string,
+  immutable = false
+): boolean {
   let st: fs.Stats;
   try { st = fs.statSync(file); } catch { return false; }
   if (!st.isFile()) return false;
   const type = REACT_MIME[path.extname(file).toLowerCase()] ?? 'application/octet-stream';
-  res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-cache' });
-  fs.createReadStream(file).pipe(res);
+  const headers: Record<string, string | number> = {
+    'Content-Type': type,
+    // Vite emits content-hashed names under /assets, so they can be cached
+    // forever; everything else keeps revalidating.
+    'Cache-Control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
+    Vary: 'Accept-Encoding',
+  };
+  if (COMPRESSIBLE.test(type)) {
+    const ae = String(req.headers['accept-encoding'] ?? '');
+    const enc = /\bbr\b/.test(ae) ? 'br' : /\bgzip\b/.test(ae) ? 'gzip' : null;
+    if (enc) {
+      const body = compressedAsset(file, st, enc);
+      headers['Content-Encoding'] = enc;
+      headers['Content-Length'] = body.length;
+      res.writeHead(200, headers);
+      res.end(req.method === 'HEAD' ? undefined : body);
+      return true;
+    }
+  }
+  headers['Content-Length'] = st.size;
+  res.writeHead(200, headers);
+  if (req.method === 'HEAD') res.end();
+  else fs.createReadStream(file).pipe(res);
   return true;
 }
 
@@ -562,6 +657,8 @@ const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers
 const server = http.createServer(async (req, res) => {
   try {
     for (const [k, v] of Object.entries(cors)) res.setHeader(k, v);
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     if (req.method === 'OPTIONS') return void res.writeHead(204).end();
     const url = new URL(req.url ?? '/', 'http://x');
     let p = url.pathname;
@@ -574,7 +671,7 @@ const server = http.createServer(async (req, res) => {
     // Built assets carry no secrets and are served before key checks.
     if (react && (p.startsWith('/assets/') || p === '/favicon.svg' || p === '/favicon.ico')) {
       const file = safeJoin(REACT_DIST, p);
-      if (file && serveStaticFile(res, file)) return;
+      if (file && serveStaticFile(req, res, file, true)) return;
     }
     // SPA shell at /, /index.html, /<key>/, /<key>/index.html, /app, /<key>/app.
     const isIndex =
@@ -660,10 +757,15 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === '/api/sessions') return json(res, 200, [...sessions.values()].sort((a, b) => b.last - a.last).map(info));
     if (p === '/api/stats') {
-      const currentPool = getPool();
-      const stats = currentPool.stats;
-      const tiles = stats.live();
-      const streams = stats.liveStreams().map((s) => ({
+      maybeSnapshot();
+      let currentPool: MultiProviderPool | undefined;
+      try { currentPool = getPool(); } catch { currentPool = undefined; }
+      const stats = currentPool?.stats;
+      const tiles = stats?.live() ?? {
+        activeStreams: 0, currentBytesPerSec: 0, peakBytesPerSec: 0,
+        articlesLastMinute: 0, errorsLastMinute: 0, bytesLastMinute: 0,
+      };
+      const streams = (stats?.liveStreams() ?? []).map((s) => ({
         id: s.id,
         nzbHash: s.nzbHash,
         filename: s.filename,
@@ -673,24 +775,51 @@ const server = http.createServer(async (req, res) => {
         bytesPerSec: s.bytesPerSec,
         openedAt: s.openedAt,
       }));
-      const providers = cfg.providers.map((p) => stats.providerNow(p.id));
-      const poolInfo = currentPool.poolInfo();
+      const providers = stats ? cfg.providers.map((p) => stats.providerNow(p.id)) : [];
+      const poolInfo = currentPool?.poolInfo();
+      const logicalCache = stats?.cache() ?? { hits: 0, misses: 0, hitRate: 0, arenaHits: 0, diskHits: 0 };
+      const diskCache = cache.stats();
+      const liveSessions = [...sessions.values()].sort((a, b) => b.last - a.last);
+      const liveHashes = new Set(liveSessions.map((s) => s.nzb.hash));
+      const recent = statsStore.recentSessions(30)
+        .filter((s) => !liveHashes.has(s.hash))
+        .map((s) => ({
+          hash: s.hash,
+          filename: s.filename,
+          size: s.size,
+          cachedLayout: s.cachedLayout,
+          url: `/stream/${s.hash}/${encodeURIComponent(s.filename)}`,
+          live: false,
+        }));
       return json(res, 200, {
         tiles,
         streams,
         providers,
-        sessions: [...sessions.values()].sort((a, b) => b.last - a.last).map(info),
-        cache: cache.stats(),
-        pool: {
-          providerCount: poolInfo.providers.length,
-          globalDownloadsInUse: poolInfo.globalDownloadsInUse,
-          globalDownloadMax: poolInfo.globalDownloadMax,
-          globalDownloadsOnWire: poolInfo.globalDownloadsOnWire,
-          globalDownloadsWaiting: poolInfo.globalDownloadsWaiting,
+        sessions: [...liveSessions.map((s) => ({ ...info(s), live: true })), ...recent],
+        cache: {
+          ...diskCache,
+          hits: logicalCache.hits,
+          misses: logicalCache.misses,
+          hitRate: logicalCache.hitRate,
+          arenaHits: logicalCache.arenaHits,
+          diskHits: logicalCache.diskHits,
         },
-        totals: stats.totals(),
+        pool: {
+          providerCount: poolInfo?.providers.length ?? 0,
+          globalDownloadsInUse: poolInfo?.globalDownloadsInUse ?? 0,
+          globalDownloadMax: poolInfo?.globalDownloadMax ?? 0,
+          globalDownloadsOnWire: poolInfo?.globalDownloadsOnWire ?? 0,
+          globalDownloadsWaiting: poolInfo?.globalDownloadsWaiting ?? 0,
+        },
+        totals: stats?.totals() ?? {
+          bytesDownloaded: 0, bytesServed: 0, streamsOpened: 0,
+          articles: 0, errors: 0, startedAt: Date.now(),
+        },
+        bandwidth: statsStore.bandwidth(),
         system: systemStats(),
         version: versionInfo(),
+        recentLogs: recentLogs(8),
+        providersConfigured: cfg.providers.length > 0,
       });
     }
     if (p === '/api/sessions/close' && req.method === 'POST') {
@@ -752,6 +881,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 setInterval(() => { for (const [k, s] of sessions) if (Date.now() - s.last > 60 * 60_000) sessions.delete(k); }, 5 * 60_000).unref();
+setInterval(() => maybeSnapshot(true), 30_000).unref();
 
 let stopping = false;
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
@@ -759,6 +889,8 @@ for (const sig of ['SIGINT', 'SIGTERM'] as const) {
     if (stopping) return;
     stopping = true;
     logger.info({ sig }, 'shutting down');
+    snapshotStats();
+    statsStore.close();
     pool?.close();
     void cache.close().catch(() => {});
     server.close(() => process.exit(0));

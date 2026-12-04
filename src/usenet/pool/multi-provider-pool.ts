@@ -214,7 +214,10 @@ export class MultiProviderPool {
   ): Promise<SharedSegment> {
     const id = segment.messageId;
     const hit = this.arena.acquire(id);
-    if (hit) return Promise.resolve(hit);
+    if (hit) {
+      this.stats.cacheHit('arena');
+      return Promise.resolve(hit);
+    }
     if (signal?.aborted) {
       return Promise.reject(new NntpError('connection', 'aborted'));
     }
@@ -284,6 +287,7 @@ export class MultiProviderPool {
     try {
       let data = await this.cache.getAsync(id);
       if (data) {
+        this.stats.cacheHit('disk');
         // Disk hit: promote into the arena (one memcpy) when a slot is free,
         // so serve-path re-touches stop paying the disk round-trip.
         lease = this.arena.checkout(data.body.length);
@@ -292,6 +296,7 @@ export class MultiProviderPool {
           data = { ...data, body: lease.slot.subarray(0, data.body.length) };
         }
       } else {
+        this.stats.cacheMiss();
         const need = Math.max(1 << 20, segment.bytes ?? 0);
         data = await this.runFetch(
           segment,
@@ -352,6 +357,7 @@ export class MultiProviderPool {
     // back to an owned copy.
     const pinned = this.arena.acquire(segment.messageId);
     if (pinned) {
+      this.stats.cacheHit('arena');
       try {
         const body = pinned.data.body;
         const dst = out();
@@ -370,7 +376,11 @@ export class MultiProviderPool {
     }
     // Disk hits return owned bodies (fresh deserialize) and ignore `out`.
     const fromDisk = await this.cache.getAsync(segment.messageId);
-    if (fromDisk) return fromDisk;
+    if (fromDisk) {
+      this.stats.cacheHit('disk');
+      return fromDisk;
+    }
+    this.stats.cacheMiss();
     return awaitAbortable(
       this.runFetch(segment, nzbHash, priority, out, signal),
       signal
@@ -447,6 +457,7 @@ export class MultiProviderPool {
     });
     const pinned = this.arena.acquire(segment.messageId);
     if (pinned) {
+      this.stats.cacheHit('arena');
       try {
         return fromHit(pinned.data); // head is copied while pinned
       } finally {

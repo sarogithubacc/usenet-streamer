@@ -4,6 +4,8 @@ export interface SessionInfo {
   size: number;
   cachedLayout?: boolean;
   url: string;
+  /** Live in this process, or restored from persisted history. */
+  live?: boolean;
 }
 
 export interface LiveTiles {
@@ -50,6 +52,9 @@ export interface Stats {
   totals: LifetimeTotals;
   system: SystemStats;
   version: VersionInfo;
+  bandwidth: BandwidthSummary;
+  recentLogs: RecentLog[];
+  providersConfigured: boolean;
 }
 
 export interface CacheStats {
@@ -63,6 +68,8 @@ export interface CacheStats {
   arenaEntries?: number;
   arenaPinned?: number;
   arenaEvictions?: number;
+  /** Logical lookups: arena hits + disk hits + misses (not delivery pins). */
+  arenaHits?: number;
 }
 
 export interface PoolStats {
@@ -77,7 +84,33 @@ export interface LifetimeTotals {
   bytesDownloaded: number;
   bytesServed: number;
   streamsOpened: number;
+  articles: number;
+  errors: number;
   startedAt: number;
+}
+
+export interface BandwidthWindow {
+  downloaded: number;
+  served: number;
+}
+
+export interface BandwidthSummary {
+  day: string;
+  today: BandwidthWindow;
+  last7: BandwidthWindow;
+  last30: BandwidthWindow;
+  month: BandwidthWindow;
+  monthStart: string;
+  trackedSince: string | null;
+  cacheLast30: { hits: number; misses: number; hitRate: number };
+}
+
+export interface RecentLog {
+  seq: number;
+  at: number;
+  level: 'warn' | 'error';
+  module: string;
+  msg: string;
 }
 
 export interface SystemStats {
@@ -116,6 +149,7 @@ export interface Provider {
   password?: string;
   maxConnections: number;
   isBackup: boolean;
+  hasPassword?: boolean;
 }
 
 export interface Indexer {
@@ -123,6 +157,7 @@ export interface Indexer {
   name: string;
   url: string;
   apiKey: string;
+  hasKey?: boolean;
 }
 
 export interface Config {
