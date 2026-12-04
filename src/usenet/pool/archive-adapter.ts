@@ -684,6 +684,10 @@ export async function openArchiveNzbVideo(
           const decision = userOnHole ? userOnHole(info) : 'pad';
           if (decision === 'pad' && holeBytes) {
             holeBytes.add(info.windowOffset, info.windowLength);
+            // Publish immediately so a replay in this process (even before the
+            // debounced disk write) sees the confirmed hole and pads it without
+            // asking providers again.
+            if (planRecord) planRecord.holes = holeBytes.serialize();
             persistHoles();
           }
           return decision;

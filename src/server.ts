@@ -510,7 +510,12 @@ function serve(req: http.IncomingMessage, res: http.ServerResponse, s: Session) 
 
 const KEY = cfg.key;
 /** Built React (MUI) UI served additively; vanilla UI stays as fallback. */
-const REACT_DIST = path.resolve(env.PUBLIC_DIR_REACT ?? 'ui-dist');
+// The production image copies the UI to `ui-dist`; local/CI builds land in
+// `ui/dist`. Prefer the deployed layout, then fall back to the dev output.
+const REACT_DIST = path.resolve(
+  env.PUBLIC_DIR_REACT ??
+    (fs.existsSync(path.resolve('ui-dist', 'index.html')) ? 'ui-dist' : 'ui/dist')
+);
 const REACT_INDEX = path.join(REACT_DIST, 'index.html');
 const reactAvailable = () => fs.existsSync(REACT_INDEX);
 
