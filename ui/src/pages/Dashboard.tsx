@@ -25,7 +25,7 @@ import {
   Tooltip,
   Typography,
 } from '@mui/material';
-import DeleteSweepOutlinedIcon from '@mui/icons-material/DeleteSweepOutlined';
+import VisibilityOffOutlinedIcon from '@mui/icons-material/VisibilityOffOutlined';
 import { apiClient, type ActivityRange, type ActivityResponse, type Stats } from '../api/client';
 import LiveThroughput from '../components/LiveThroughput';
 
@@ -172,9 +172,13 @@ export default function Dashboard({
   const [activityError, setActivityError] = useState<string | null>(null);
   const [activityLoading, setActivityLoading] = useState(true);
   const [reload, setReload] = useState(0);
-  const [clearOpen, setClearOpen] = useState(false);
-  const [clearing, setClearing] = useState(false);
-  const [toast, setToast] = useState<{ msg: string; severity: 'success' | 'error' } | null>(null);
+  const [hideOpen, setHideOpen] = useState(false);
+  const [hiding, setHiding] = useState(false);
+  const [toast, setToast] = useState<{
+    msg: string;
+    severity: 'success' | 'error';
+    undo?: boolean;
+  } | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -217,20 +221,31 @@ export default function Dashboard({
     scrollRef.current?.scrollTo({ top: 0 });
   }, [range]);
 
-  const clearLogs = async () => {
-    setClearing(true);
+  const hideLogs = async () => {
+    setHiding(true);
     try {
-      const { cleared } = await apiClient.clearActivity();
-      setClearOpen(false);
+      await apiClient.hideActivity();
+      setHideOpen(false);
       setToast({
-        msg: cleared ? `Cleared ${cleared} log ${cleared === 1 ? 'entry' : 'entries'}` : 'Logs were already empty',
+        msg: 'History hidden · entries kept for 10 days for debugging',
         severity: 'success',
+        undo: true,
       });
       setReload((n) => n + 1);
     } catch (e) {
-      setToast({ msg: `Could not clear logs: ${(e as Error).message}`, severity: 'error' });
+      setToast({ msg: `Could not hide history: ${(e as Error).message}`, severity: 'error' });
     } finally {
-      setClearing(false);
+      setHiding(false);
+    }
+  };
+
+  const undoHide = async () => {
+    try {
+      await apiClient.unhideActivity();
+      setToast({ msg: 'History restored', severity: 'success' });
+      setReload((n) => n + 1);
+    } catch (e) {
+      setToast({ msg: `Could not restore history: ${(e as Error).message}`, severity: 'error' });
     }
   };
 
@@ -412,7 +427,7 @@ export default function Dashboard({
         </CardContent>
       </Card>
 
-      {/* Activity: scrollable, filterable, clearable */}
+      {/* Activity: scrollable, filterable, hideable */}
       <Box>
         <Card>
           <Stack
@@ -464,16 +479,16 @@ export default function Dashboard({
               <ToggleButton value="24h" aria-label="Last 24 hours">24h</ToggleButton>
               <ToggleButton value="10d" aria-label="Last 10 days">10d</ToggleButton>
             </ToggleButtonGroup>
-            <Tooltip title="Clear logs">
+            <Tooltip title="Hide activity history">
               <span>
                 <IconButton
                   size="small"
-                  aria-label="Clear activity logs"
-                  onClick={() => setClearOpen(true)}
+                  aria-label="Hide activity history"
+                  onClick={() => setHideOpen(true)}
                   disabled={!activity || activity.counts[range] === 0}
                   sx={{ width: 36, height: 36 }}
                 >
-                  <DeleteSweepOutlinedIcon fontSize="small" />
+                  <VisibilityOffOutlinedIcon fontSize="small" />
                 </IconButton>
               </span>
             </Tooltip>
@@ -495,10 +510,16 @@ export default function Dashboard({
           ) : !activity || activity.entries.length === 0 ? (
             <Box sx={{ px: 1.25, py: 3, textAlign: 'center' }}>
               <Typography variant="body2" color="text.secondary">
-                {range === '24h' ? 'No activity in the last 24 hours.' : 'No activity in the last 10 days.'}
+                {activity?.hidden
+                  ? 'History is hidden.'
+                  : range === '24h'
+                    ? 'No activity in the last 24 hours.'
+                    : 'No activity in the last 10 days.'}
               </Typography>
               <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.5 }}>
-                NZB downloads, searches and playback appear here.
+                {activity?.hidden
+                  ? 'New activity will appear here. Older entries are kept for debugging.'
+                  : 'NZB downloads, searches and playback appear here.'}
               </Typography>
             </Box>
           ) : (
@@ -670,35 +691,46 @@ export default function Dashboard({
       </Stack>
 
       <Dialog
-        open={clearOpen}
+        open={hideOpen}
         onClose={() => {
-          if (!clearing) setClearOpen(false);
+          if (!hiding) setHideOpen(false);
         }}
         maxWidth="xs"
         fullWidth
       >
-        <DialogTitle>Clear activity logs?</DialogTitle>
+        <DialogTitle>Hide activity history?</DialogTitle>
         <DialogContent>
           <DialogContentText>
-            This removes all stored activity from the last 10 days, including download, playback and
-            error entries. This cannot be undone.
+            This hides the current entries from the dashboard. They stay on the server for 10 days,
+            so they are still available for debugging. New activity will appear here as it happens.
           </DialogContentText>
         </DialogContent>
         <DialogActions sx={{ px: 2, pb: 1.5 }}>
-          <Button onClick={() => setClearOpen(false)} disabled={clearing}>Cancel</Button>
-          <Button onClick={clearLogs} color="error" variant="contained" disabled={clearing}>
-            {clearing ? 'Clearing…' : 'Clear logs'}
+          <Button onClick={() => setHideOpen(false)} disabled={hiding}>Cancel</Button>
+          <Button onClick={hideLogs} variant="contained" disabled={hiding}>
+            {hiding ? 'Hiding…' : 'Hide history'}
           </Button>
         </DialogActions>
       </Dialog>
 
       <Snackbar
         open={!!toast}
-        autoHideDuration={4000}
+        autoHideDuration={toast?.undo ? 6000 : 4000}
         onClose={() => setToast(null)}
         anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}
       >
-        <Alert severity={toast?.severity ?? 'success'} onClose={() => setToast(null)} sx={{ py: 0 }}>
+        <Alert
+          severity={toast?.severity ?? 'success'}
+          onClose={() => setToast(null)}
+          sx={{ py: 0, alignItems: 'center' }}
+          action={
+            toast?.undo ? (
+              <Button color="inherit" size="small" onClick={undoHide} sx={{ fontWeight: 700 }}>
+                Undo
+              </Button>
+            ) : undefined
+          }
+        >
           {toast?.msg}
         </Alert>
       </Snackbar>

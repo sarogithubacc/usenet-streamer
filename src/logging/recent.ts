@@ -30,7 +30,6 @@ const MAX_MSG = 240;
 /** Optional durable mirror (StatsStore); memory still works without it. */
 export interface ActivityStore {
   append(entry: Omit<RecentLogEntry, 'seq'>): void;
-  clear(): number;
 }
 let store: ActivityStore | null = null;
 
@@ -133,15 +132,4 @@ export function activityCount(since = 0): number {
     n++;
   }
   return n;
-}
-
-/** Clear memory and the durable mirror; returns how many rows were removed. */
-export function clearRecentLogs(): number {
-  const count = entries.length;
-  entries.length = 0;
-  try {
-    return Math.max(count, store?.clear() ?? 0);
-  } catch {
-    return count;
-  }
 }

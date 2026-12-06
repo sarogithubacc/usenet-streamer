@@ -16,7 +16,7 @@ import { SegmentCache } from './usenet/pool/segment-cache.js';
 import { StatsAccumulator } from './usenet/stats/accumulator.js';
 import { systemStats, versionInfo } from './system-stats.js';
 import { StatsStore } from './stats-store.js';
-import { recentLogs, recordActivity, seedRecentLogs, setActivityStore, clearRecentLogs, activityCount, ACTIVITY_RETENTION_MS } from './logging/recent.js';
+import { recentLogs, recordActivity, seedRecentLogs, setActivityStore, activityCount, ACTIVITY_RETENTION_MS } from './logging/recent.js';
 import { FileStream } from './usenet/pool/file-stream.js';
 import { parseNzb } from './usenet/nzb/parse.js';
 import {
@@ -75,8 +75,9 @@ const statsStore = new StatsStore(path.join(dataDir, 'stats.db'));
 seedRecentLogs(statsStore.activity(Date.now() - ACTIVITY_RETENTION_MS, 5000));
 setActivityStore({
   append: (entry) => statsStore.appendActivity(entry),
-  clear: () => statsStore.clearActivity(),
 });
+// Clearing in the UI only hides the view; entries stay for 10 days for debugging.
+let activityHiddenBefore = statsStore.activityHiddenBefore();
 let pool: MultiProviderPool | undefined;
 let options = DEFAULT_ENGINE_OPTIONS;
 
@@ -849,22 +850,34 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/activity') {
       const now = Date.now();
       const range: ActivityRange = url.searchParams.get('range') === '10d' ? '10d' : '24h';
+      const floor = (ms: number) =>
+        Math.max(now - ms, activityHiddenBefore ? activityHiddenBefore + 1 : 0);
       const counts = {
-        '24h': activityCount(now - ACTIVITY_WINDOWS['24h']),
-        '10d': activityCount(now - ACTIVITY_WINDOWS['10d']),
+        '24h': activityCount(floor(ACTIVITY_WINDOWS['24h'])),
+        '10d': activityCount(floor(ACTIVITY_WINDOWS['10d'])),
       };
       const limit = range === '10d' ? 1000 : 500;
-      const entries = recentLogs(limit, undefined, now - ACTIVITY_WINDOWS[range]);
+      const entries = recentLogs(limit, undefined, floor(ACTIVITY_WINDOWS[range]));
       return json(res, 200, {
         range,
-        since: now - ACTIVITY_WINDOWS[range],
+        since: floor(ACTIVITY_WINDOWS[range]),
         counts,
         entries,
         truncated: entries.length < counts[range],
+        hidden: activityHiddenBefore > 0,
       });
     }
-    if (p === '/api/activity/clear' && req.method === 'POST') {
-      return json(res, 200, { cleared: clearRecentLogs() });
+    // The dashboard's "clear" only hides the view; rows remain queryable for
+    // debugging until the normal 10-day retention window removes them.
+    if ((p === '/api/activity/hide' || p === '/api/activity/clear') && req.method === 'POST') {
+      activityHiddenBefore = Date.now();
+      statsStore.hideActivity(activityHiddenBefore);
+      return json(res, 200, { hidden: true, hiddenBefore: activityHiddenBefore });
+    }
+    if (p === '/api/activity/unhide' && req.method === 'POST') {
+      activityHiddenBefore = 0;
+      statsStore.showActivity();
+      return json(res, 200, { hidden: false });
     }
     if (p === '/api/stats') {
       maybeSnapshot();
