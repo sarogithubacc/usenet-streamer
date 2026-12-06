@@ -126,8 +126,6 @@ export interface ActivityResponse {
   entries: RecentLog[];
   /** True when the newest entries exceed the per-range response cap. */
   truncated: boolean;
-  /** The dashboard view was cleared; older rows are still retained server-side. */
-  hidden: boolean;
 }
 
 export interface SystemStats {
@@ -228,9 +226,7 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
 export const apiClient = {
   stats: () => api<Stats>('/api/stats'),
   activity: (range: ActivityRange) => api<ActivityResponse>(`/api/activity?range=${range}`),
-  hideActivity: () =>
-    api<{ hidden: boolean; hiddenBefore: number }>('/api/activity/hide', { method: 'POST' }),
-  unhideActivity: () => api<{ hidden: boolean }>('/api/activity/unhide', { method: 'POST' }),
+  clearActivity: () => api<{ cleared: number }>('/api/activity/clear', { method: 'POST' }),
   config: () => api<Config>('/api/config'),
   test: (kind: string, id: string) =>
     api<{ ok: boolean; message: string }>('/api/test', {

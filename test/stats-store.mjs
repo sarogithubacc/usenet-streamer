@@ -56,7 +56,7 @@ try {
   check('30-day cache hit rate uses only the 30-day window', s.cacheLast30.hits === 3 && s.cacheLast30.misses === 1);
   b.close();
 
-  // 3) Activity persists, filters by time, hides without deleting, and prunes.
+  // 3) Activity persists, filters by time, clears, and prunes beyond 10 days.
   const activityFile = path.join(dir, 'activity.db');
   const now = Date.now();
   const c = new StatsStore(activityFile);
@@ -65,17 +65,11 @@ try {
   check('activity counts both retained rows', c.activityCount(0) === 2);
   check('activity 24h filter excludes older rows', c.activity(now - 86_400_000, 10).length === 1);
   check('activity returns newest first', c.activity(0, 10)[0].module === 'nzb');
-  check('activity starts with no hide marker', c.activityHiddenBefore() === 0);
-  c.hideActivity(now);
   c.close();
 
   const c2 = new StatsStore(activityFile);
   check('activity survives a restart', c2.activityCount(0) === 2);
-  check('activity hide marker survives a restart', c2.activityHiddenBefore() > 0);
-  check('activity hide never deletes debugging rows', c2.activityCount(0) === 2);
-  c2.showActivity();
-  check('activity unhide clears the marker but keeps rows', c2.activityHiddenBefore() === 0 && c2.activityCount(0) === 2);
-  check('activity maintenance clear deletes rows', c2.clearActivity() === 2 && c2.activityCount(0) === 0);
+  check('activity clear reports removed rows', c2.clearActivity() === 2 && c2.activityCount(0) === 0);
   c2.close();
 
   // Old rows are pruned when the store opens.

@@ -131,10 +131,6 @@ export class StatsStore {
         );
         CREATE INDEX IF NOT EXISTS activity_at
           ON activity(at DESC);
-        CREATE TABLE IF NOT EXISTS settings (
-          key TEXT PRIMARY KEY,
-          value TEXT NOT NULL
-        );
       `);
       // Older builds stored the source NZB URL here, which may embed an
       // indexer API key. It is display-unused now; drop it when supported.
@@ -398,49 +394,7 @@ export class StatsStore {
     }
   }
 
-  /** Persisted "hide older than this" marker; rows stay for debugging. */
-  activityHiddenBefore(): number {
-    if (!this.db) return 0;
-    try {
-      const row = this.db
-        .prepare('SELECT value FROM settings WHERE key = ?')
-        .get('activity_hidden_before') as unknown as { value: string } | undefined;
-      const at = Number(row?.value ?? 0);
-      return Number.isFinite(at) && at > 0 ? at : 0;
-    } catch {
-      return 0;
-    }
-  }
-
-  /** Hide dashboard history up to `before` without deleting any rows. */
-  hideActivity(before = Date.now()): void {
-    if (!this.db) return;
-    try {
-      this.db
-        .prepare(
-          `INSERT INTO settings (key, value) VALUES ('activity_hidden_before', ?)
-           ON CONFLICT(key) DO UPDATE SET value = excluded.value`
-        )
-        .run(String(before));
-    } catch {
-      // Cosmetic view preference only.
-    }
-  }
-
-  /** Restore the full dashboard history. */
-  showActivity(): void {
-    if (!this.db) return;
-    try {
-      this.db.prepare(`DELETE FROM settings WHERE key = 'activity_hidden_before'`).run();
-    } catch {
-      // ignore
-    }
-  }
-
-  /**
-   * Delete persisted activity outright. Not used by the dashboard's Clear
-   * action (which only hides the view); keep for maintenance and tests.
-   */
+  /** Delete all persisted activity; returns the number of removed rows. */
   clearActivity(): number {
     if (!this.db) return 0;
     try {

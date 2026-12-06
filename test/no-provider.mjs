@@ -60,14 +60,8 @@ try {
   check('no-provider recent logs array', Array.isArray(s.recentLogs));
   const activity = await (await fetch(`${base}/api/activity?range=24h&key=${key}`)).json();
   check('no-provider activity is empty', Array.isArray(activity.entries) && activity.entries.length === 0 && activity.counts['10d'] === 0);
-  const hiddenEmpty = await (
-    await fetch(`${base}/api/activity/hide?key=${key}`, { method: 'POST' })
-  ).json();
-  check('no-provider hide works', hiddenEmpty.hidden === true);
-  const restoredEmpty = await (
-    await fetch(`${base}/api/activity/unhide?key=${key}`, { method: 'POST' })
-  ).json();
-  check('no-provider unhide works', restoredEmpty.hidden === false);
+  const clearEmpty = await (await fetch(`${base}/api/activity/clear?key=${key}`, { method: 'POST' })).json();
+  check('no-provider clear is a no-op', clearEmpty.cleared === 0);
   const page = await fetch(`${base}/${key}`);
   check('no-provider UI shell still served', page.status === 200);
 } catch (err) {
