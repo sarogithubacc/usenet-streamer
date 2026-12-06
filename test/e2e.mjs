@@ -431,7 +431,7 @@ check('blocklisted release is refused without re-opening', directDead.status ===
 const stats = await (await fetch(`${base}/api/stats?key=k`)).json();
 check('api stats returns tiles', stats.tiles && typeof stats.tiles.currentBytesPerSec === 'number' && typeof stats.tiles.activeStreams === 'number');
 check('api stats lists live streams', Array.isArray(stats.streams));
-check('api stats lists providers', Array.isArray(stats.providers));
+check('api stats lists providers with names', Array.isArray(stats.providers) && !!stats.providers[0]?.name);
 check('api stats has system/version', stats.system?.cpu?.cores > 0 && !!stats.version?.node);
 check('api stats records lifetime totals', stats.totals?.bytesDownloaded > 0 && stats.totals?.bytesServed > 0);
 check('api stats records logical cache lookups', stats.cache && stats.cache.hits + stats.cache.misses > 0);

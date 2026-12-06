@@ -371,7 +371,14 @@ export default function Dashboard({
               {providers.map((p, i) => (
                 <ListItem key={p.providerId} divider={i < providers.length - 1} sx={{ px: 1.25, py: 0.75 }}>
                   <ListItemText
-                    primary={<Typography variant="body2" fontWeight={600} noWrap>{p.providerId}</Typography>}
+                    primary={
+                      <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center' }}>
+                        <Typography variant="body2" fontWeight={600} noWrap sx={{ minWidth: 0 }}>
+                          {p.name || p.providerId}
+                        </Typography>
+                        {p.isBackup && <Chip size="small" label="Backup" variant="outlined" sx={{ flexShrink: 0 }} />}
+                      </Stack>
+                    }
                     secondary={
                       <Typography variant="caption" color="text.secondary" component="span">
                         {fmtSpeed(p.bytesPerSec)} · {fmtBytes(p.bytesDownloaded)} · {fmtPct(p.successRate)} ok

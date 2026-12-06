@@ -738,13 +738,13 @@ const server = http.createServer(async (req, res) => {
         const v: Idx = { id: old?.id ?? rid(), name: item.name || new URL(item.url).host, url: String(item.url).trim(), apiKey: item.apiKey || old?.apiKey || '' };
         old ? Object.assign(old, v) : cfg.indexers.push(v);
       } else throw new Error('Unknown kind');
-      save(); return json(res, 200, publicCfg());
+      save(); return json(res, 200, { ...publicCfg(), addon: `${origin(req)}/${KEY}/manifest.json` });
     }
     if (p === '/api/delete' && req.method === 'POST') {
       const { kind, id } = await readJson(req);
       if (kind === 'provider') { cfg.providers = cfg.providers.filter((x) => x.id !== id); resetPool(); }
       else if (kind === 'indexer') cfg.indexers = cfg.indexers.filter((x) => x.id !== id);
-      save(); return json(res, 200, publicCfg());
+      save(); return json(res, 200, { ...publicCfg(), addon: `${origin(req)}/${KEY}/manifest.json` });
     }
     if (p === '/api/test' && req.method === 'POST') {
       const { kind, id } = await readJson(req);
@@ -780,7 +780,13 @@ const server = http.createServer(async (req, res) => {
         bytesPerSec: s.bytesPerSec,
         openedAt: s.openedAt,
       }));
-      const providers = stats ? cfg.providers.map((p) => stats.providerNow(p.id)) : [];
+      const providers = stats
+        ? cfg.providers.map((p) => ({
+            ...stats.providerNow(p.id),
+            name: p.name || p.host || p.id,
+            isBackup: !!p.isBackup,
+          }))
+        : [];
       const poolInfo = currentPool?.poolInfo();
       const logicalCache = stats?.cache() ?? { hits: 0, misses: 0, hitRate: 0, arenaHits: 0, diskHits: 0 };
       const diskCache = cache.stats();

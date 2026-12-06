@@ -8,8 +8,13 @@ export type Tab = 'dashboard' | 'setup';
 
 const TABS: Tab[] = ['dashboard', 'setup'];
 
+/** Tabs are deep-linkable so a refresh or bookmark keeps the current page. */
+function tabFromUrl(): Tab {
+  return new URLSearchParams(window.location.search).get('tab') === 'setup' ? 'setup' : 'dashboard';
+}
+
 export function App() {
-  const [tab, setTab] = useState<Tab>('dashboard');
+  const [tab, setTab] = useState<Tab>(tabFromUrl);
   const [stats, setStats] = useState<Stats | null>(null);
   const [statsError, setStatsError] = useState<string | null>(null);
 
@@ -61,7 +66,13 @@ export function App() {
         {TABS.map((t) => (
           <ButtonBase
             key={t}
-            onClick={() => setTab(t)}
+            onClick={() => {
+              setTab(t);
+              const u = new URL(window.location.href);
+              if (t === 'setup') u.searchParams.set('tab', 'setup');
+              else u.searchParams.delete('tab');
+              window.history.replaceState(null, '', u);
+            }}
             sx={{
               flex: 1,
               bgcolor: tab === t ? 'primary.main' : 'transparent',

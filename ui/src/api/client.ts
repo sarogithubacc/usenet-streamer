@@ -30,6 +30,9 @@ export interface LiveStream {
 
 export interface ProviderStat {
   providerId: string;
+  /** Human-readable provider name from Setup (falls back to the id). */
+  name?: string;
+  isBackup?: boolean;
   segmentsFetched: number;
   bytesDownloaded: number;
   missingSegments: number;
