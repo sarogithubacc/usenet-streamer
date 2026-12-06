@@ -1,34 +1,50 @@
 /**
- * Small in-memory ring of recent warnings/errors for the dashboard. Kept
+ * Small in-memory ring of recent activity for the dashboard. Entries are
  * intentionally message-only (never arbitrary log objects) so credentials or
- * indexer URLs cannot leak into the UI, and benign player aborts are ignored.
+ * indexer URLs cannot leak into the UI. Curated info events (NZB downloads,
+ * sessions opened, lookups) sit next to warnings and errors. Benign player
+ * aborts are ignored.
  */
+export type RecentLevel = 'info' | 'warn' | 'error';
+
 export interface RecentLogEntry {
   seq: number;
   at: number;
-  level: 'warn' | 'error';
+  level: RecentLevel;
   module: string;
   msg: string;
 }
 
-const MAX = 50;
+const MAX = 100;
 const entries: RecentLogEntry[] = [];
 let seq = 0;
 
 const SECRET = /\b(key|api[_-]?key|password|passwd|token)=([^&\s]+)/gi;
-const MAX_MSG = 300;
+const URL_WITH_QUERY = /\bhttps?:\/\/[^\s]+/gi;
+const MAX_MSG = 240;
 
 function scrub(msg: string): string {
-  return msg.replace(SECRET, '$1=***').slice(0, MAX_MSG);
+  return msg
+    .replace(SECRET, '$1=***')
+    .replace(URL_WITH_QUERY, (raw) => {
+      // Keep only the origin: query strings may carry API keys.
+      try { return new URL(raw).origin; } catch { return '[url]'; }
+    })
+    .slice(0, MAX_MSG);
 }
 
 function isNoise(msg: string, detail: string): boolean {
   // Players abort Range requests constantly during normal seeking/teardown.
-  return /operation was aborted|aborted/i.test(`${msg} ${detail}`) && /read stream|abort/i.test(msg);
+  if (/operation was aborted|aborted/i.test(`${msg} ${detail}`) && /read stream|abort/i.test(msg)) return true;
+  // Expected 4xx/5xx upstream failures already have a specific curated entry
+  // (provider test, search, NZB download…); don't duplicate them with the
+  // generic "request failed". Unknown internal errors now report 500 and stay.
+  if (msg === 'request failed' && /"status":(4\d\d|50[23])/.test(detail)) return true;
+  return false;
 }
 
 export function recordRecentLog(
-  level: 'warn' | 'error',
+  level: RecentLevel,
   module: string,
   msg: string,
   detail = ''
@@ -44,10 +60,19 @@ export function recordRecentLog(
   if (entries.length > MAX) entries.splice(0, entries.length - MAX);
 }
 
-/** Newest-first warnings/errors, optionally filtered by level. */
+/** Curated user-facing event (download, lookup, playback, provider test). */
+export function recordActivity(
+  module: string,
+  msg: string,
+  level: RecentLevel = 'info'
+): void {
+  recordRecentLog(level, module, msg);
+}
+
+/** Newest-first activity, optionally filtered by level. */
 export function recentLogs(
-  limit = 8,
-  levels: Array<'warn' | 'error'> = ['warn', 'error']
+  limit = 12,
+  levels: RecentLevel[] = ['info', 'warn', 'error']
 ): RecentLogEntry[] {
   const allow = new Set(levels);
   const out: RecentLogEntry[] = [];

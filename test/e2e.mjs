@@ -439,6 +439,7 @@ check('api stats has persisted bandwidth', stats.bandwidth && stats.bandwidth.to
 check('api stats reports tracking start', typeof stats.bandwidth.trackedSince === 'string');
 check('api stats lists recent sessions', Array.isArray(stats.sessions) && stats.sessions.length > 0);
 check('api stats has recent logs array', Array.isArray(stats.recentLogs) && stats.recentLogs.length > 0);
+check('recent activity records playback/NZB info', stats.recentLogs.some((l) => l.level === 'info'));
 check('api stats reports provider configured', stats.providersConfigured === true);
 console.log('NNTP BODY commands issued:', bodyCount);
 console.log(fails ? `${fails} FAILED` : 'ALL PASSED');

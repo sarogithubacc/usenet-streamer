@@ -111,7 +111,8 @@ export interface BandwidthSummary {
 export interface RecentLog {
   seq: number;
   at: number;
-  level: 'warn' | 'error';
+  /** Curated success/info events sit next to warnings and errors. */
+  level: 'info' | 'warn' | 'error';
   module: string;
   msg: string;
 }

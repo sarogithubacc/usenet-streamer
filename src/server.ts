@@ -16,7 +16,7 @@ import { SegmentCache } from './usenet/pool/segment-cache.js';
 import { StatsAccumulator } from './usenet/stats/accumulator.js';
 import { systemStats, versionInfo } from './system-stats.js';
 import { StatsStore } from './stats-store.js';
-import { recentLogs } from './logging/recent.js';
+import { recentLogs, recordActivity } from './logging/recent.js';
 import { FileStream } from './usenet/pool/file-stream.js';
 import { parseNzb } from './usenet/nzb/parse.js';
 import {
@@ -53,6 +53,13 @@ const num = (v: string | undefined, d: number) => {
   const n = Number(v);
   return Number.isFinite(n) && n >= 0 ? n : d;
 };
+/** Compact size for one-line activity entries. */
+const fmtSize = (n: number) =>
+  n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(2)} GB`
+    : n >= 1024 ** 2 ? `${(n / 1024 ** 2).toFixed(1)} MB`
+      : `${Math.max(1, Math.round(n / 1024))} KB`;
+/** Indexer host only: never put an NZB URL (and its API key) in the UI log. */
+const hostOf = (url: string) => { try { return new URL(url).host; } catch { return 'indexer'; } };
 const cacheGb = num(env.CACHE_GB, 2);
 const prefetch = Math.min(512, Math.max(1, Math.floor(num(env.PREFETCH, 32))));
 const cacheDir = env.CACHE_DIR ?? path.join(dataDir, 'cache');
@@ -196,6 +203,7 @@ function fetchNzb(nzbUrl: string): Promise<Buffer> {
           void fs.promises.mkdir(path.dirname(nzbCachePath(nzbUrl)), { recursive: true })
             .then(() => fs.promises.writeFile(nzbCachePath(nzbUrl), buf))
             .catch(() => {});
+          recordActivity('nzb', `Downloaded NZB from ${hostOf(nzbUrl)} · ${fmtSize(buf.length)}`);
           return buf;
         }
         lastStatus = res.status;
@@ -217,11 +225,14 @@ function fetchNzb(nzbUrl: string): Promise<Buffer> {
     const stale = await cachedNzb(nzbUrl, true);
     if (stale) {
       logger.warn({ url: nzbUrl, lastStatus, err: lastErr }, 'NZB fetch failed; using cached copy');
+      recordActivity('nzb', `NZB download failed; using cached copy${lastStatus ? ` (HTTP ${lastStatus})` : ''}`, 'warn');
       return stale;
     }
     if (lastStatus && !lastErr) {
+      recordActivity('nzb', `NZB download failed from ${hostOf(nzbUrl)} · HTTP ${lastStatus}`, 'error');
       throw new HttpError(`NZB fetch failed: ${lastStatus} (indexer rate limit, try again shortly)`, lastStatus === 429 ? 503 : 502);
     }
+    recordActivity('nzb', `NZB download failed from ${hostOf(nzbUrl)} · ${(lastErr as Error)?.message ?? 'network error'}`, 'error');
     throw new HttpError(`NZB fetch failed: ${(lastErr as Error)?.message ?? 'network error'}`, 503);
   })();
   nzbInFlight.set(nzbUrl, p);
@@ -365,6 +376,7 @@ async function addNzb(nzbUrl: string): Promise<Session> {
         { hash: nzb.hash, file: s.filename, size: s.size },
         'joined numeric-split session opened'
       );
+      recordActivity('play', `Opened "${s.filename}" · ${fmtSize(s.size)} · joined files`);
       return s;
     }
   }
@@ -394,6 +406,10 @@ async function addNzb(nzbUrl: string): Promise<Session> {
         logger.info(
           { hash: nzb.hash, file: s.filename, size: s.size, cachedLayout: opened.cached },
           'archive session opened'
+        );
+        recordActivity(
+          'play',
+          `Opened "${s.filename}" · ${fmtSize(s.size)}${opened.cached ? ' · cached layout' : ' · archive'}`
         );
         return s;
       } catch (archiveErr) {
@@ -459,6 +475,7 @@ async function addNzb(nzbUrl: string): Promise<Session> {
   sessions.set(nzb.hash, s);
   rememberSession(s);
   logger.info({ hash: nzb.hash, file: s.filename, size: s.size }, 'session opened');
+  recordActivity('play', `Opened "${s.filename}" · ${fmtSize(s.size)}`);
   return s;
 }
 
@@ -697,13 +714,26 @@ const server = http.createServer(async (req, res) => {
     if (sm) {
       const type = sm[1], id = decodeURIComponent(sm[2]);
       const max = cfg.settings.maxSizeGB * 1024 ** 3;
-      const hits = (await findStreams(cfg.indexers, type, id))
-        .filter((h) => !max || h.size <= max)
-        .sort((a, b) => resOf(b.title) - resOf(a.title) || b.size - a.size)
-        .slice(0, cfg.settings.maxResults);
+      const started = Date.now();
+      let hits: Awaited<ReturnType<typeof findStreams>>;
+      try {
+        hits = (await findStreams(cfg.indexers, type, id))
+          .filter((h) => !max || h.size <= max)
+          .sort((a, b) => resOf(b.title) - resOf(a.title) || b.size - a.size)
+          .slice(0, cfg.settings.maxResults);
+      } catch (err) {
+        recordActivity('search', `Lookup failed for ${id} · ${(err as Error)?.message ?? 'unknown error'}`, 'error');
+        throw err;
+      }
       const base = origin(req);
       // Blocklisted (proven unplayable) releases are not offered again.
       const visible = hits.filter((h) => !isBlockedUrl(h.nzb));
+      const blocked = hits.length - visible.length;
+      recordActivity(
+        'search',
+        `${type === 'movie' ? 'Movie' : 'Series'} ${id} · ${visible.length} stream${visible.length === 1 ? '' : 's'}${blocked ? ` · ${blocked} blocked` : ''} · ${((Date.now() - started) / 1000).toFixed(1)}s`,
+        visible.length ? 'info' : 'warn'
+      );
       return json(res, 200, { streams: visible.map((h, i) => {
         const r = resOf(h.title);
         // The token carries this release first, then a few nearby alternatives,
@@ -731,33 +761,66 @@ const server = http.createServer(async (req, res) => {
           tls: !!item.tls, username: item.username || undefined, password: item.password || old?.password,
           maxConnections: Math.min(100, Math.max(1, Number(item.maxConnections) || 20)), isBackup: !!item.isBackup };
         old ? Object.assign(old, v) : cfg.providers.push(v);
+        recordActivity('setup', `${old ? 'Updated' : 'Added'} provider "${v.name}"`);
         resetPool();
       } else if (kind === 'indexer') {
         const old = cfg.indexers.find((x) => x.id === item.id);
         if (!/^https?:\/\//.test(item.url ?? '')) throw new Error('Indexer URL must start with http:// or https://');
         const v: Idx = { id: old?.id ?? rid(), name: item.name || new URL(item.url).host, url: String(item.url).trim(), apiKey: item.apiKey || old?.apiKey || '' };
         old ? Object.assign(old, v) : cfg.indexers.push(v);
+        recordActivity('setup', `${old ? 'Updated' : 'Added'} indexer "${v.name}"`);
       } else throw new Error('Unknown kind');
       save(); return json(res, 200, { ...publicCfg(), addon: `${origin(req)}/${KEY}/manifest.json` });
     }
     if (p === '/api/delete' && req.method === 'POST') {
       const { kind, id } = await readJson(req);
+      const victim = kind === 'provider'
+        ? (() => { const p = cfg.providers.find((x) => x.id === id); return p?.name || p?.host; })()
+        : (() => { const i = cfg.indexers.find((x) => x.id === id); return i?.name || hostOf(i?.url ?? ''); })();
       if (kind === 'provider') { cfg.providers = cfg.providers.filter((x) => x.id !== id); resetPool(); }
       else if (kind === 'indexer') cfg.indexers = cfg.indexers.filter((x) => x.id !== id);
+      if (victim) recordActivity('setup', `Removed ${kind} "${victim}"`);
       save(); return json(res, 200, { ...publicCfg(), addon: `${origin(req)}/${KEY}/manifest.json` });
     }
     if (p === '/api/test' && req.method === 'POST') {
       const { kind, id } = await readJson(req);
       const target = kind === 'provider' ? cfg.providers.find((x) => x.id === id) : cfg.indexers.find((x) => x.id === id);
       if (!target) throw new Error('Not found');
-      return json(res, 200, { ok: true, message: await (kind === 'provider' ? testProvider(target as Prov) : testIndexer(target as Idx)) });
+      const label = kind === 'provider'
+        ? ((target as Prov).name || (target as Prov).host)
+        : ((target as Idx).name || hostOf((target as Idx).url));
+      try {
+        const message = await (kind === 'provider' ? testProvider(target as Prov) : testIndexer(target as Idx));
+        recordActivity(kind, `${kind === 'provider' ? 'Provider' : 'Indexer'} "${label}" connected`);
+        return json(res, 200, { ok: true, message });
+      } catch (err) {
+        const message = (err as Error)?.message ?? 'unknown error';
+        recordActivity(kind, `${kind === 'provider' ? 'Provider' : 'Indexer'} "${label}" failed · ${message}`, 'error');
+        // Invalid credentials/URL is user-fixable input, not a server fault.
+        throw new HttpError(message, 422);
+      }
     }
 
     // ---- Playback + session API ----
     if (p === '/api/search') {
       if (!cfg.indexers.length) return json(res, 501, { error: 'Add an indexer in Setup first, or use the NZB link tab.' });
-      const { hits, errors } = await searchAllDetailed(cfg.indexers, { t: 'search', q: url.searchParams.get('q') ?? '' });
-      if (!hits.length && errors.length) return json(res, 502, { error: errors.join('; ') });
+      const q = (url.searchParams.get('q') ?? '').trim().slice(0, 80);
+      const started = Date.now();
+      const { hits, errors } = await searchAllDetailed(cfg.indexers, { t: 'search', q });
+      const secs = ((Date.now() - started) / 1000).toFixed(1);
+      if (!hits.length && errors.length) {
+        recordActivity(
+          'search',
+          `Search "${q || 'everything'}" failed · ${errors.length} indexer error${errors.length === 1 ? '' : 's'} · ${errors[0]}`,
+          'error'
+        );
+        return json(res, 502, { error: errors.join('; ') });
+      }
+      recordActivity(
+        'search',
+        `Search "${q || 'everything'}" · ${hits.length} result${hits.length === 1 ? '' : 's'}${errors.length ? ` · ${errors.length} indexer error${errors.length === 1 ? '' : 's'}` : ''} · ${secs}s`,
+        errors.length ? 'warn' : 'info'
+      );
       return json(res, 200, hits);
     }
     if (p === '/api/sessions') return json(res, 200, [...sessions.values()].sort((a, b) => b.last - a.last).map(info));
@@ -829,7 +892,7 @@ const server = http.createServer(async (req, res) => {
         bandwidth: statsStore.bandwidth(),
         system: systemStats(),
         version: versionInfo(),
-        recentLogs: recentLogs(8),
+        recentLogs: recentLogs(10),
         providersConfigured: cfg.providers.length > 0,
       });
     }
@@ -884,7 +947,7 @@ const server = http.createServer(async (req, res) => {
     }
     res.writeHead(404).end('not found');
   } catch (err) {
-    const status = err instanceof HttpError ? err.status : 502;
+    const status = err instanceof HttpError ? err.status : 500;
     logger.warn({ err, status }, 'request failed');
     if (!res.headersSent) return void json(res, status, { error: (err as Error).message });
     res.end();

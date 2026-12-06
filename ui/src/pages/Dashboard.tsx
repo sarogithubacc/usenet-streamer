@@ -49,6 +49,15 @@ function fmtOpen(openedAt: number): string {
   return fmtUptime(Math.max(0, (Date.now() - openedAt) / 1000));
 }
 
+/** Activity timestamps: compact and relative, refreshed by the 2s poll. */
+function fmtAgo(at: number): string {
+  const sec = Math.max(0, (Date.now() - at) / 1000);
+  if (sec < 45) return 'now';
+  if (sec < 3600) return `${Math.round(sec / 60)}m`;
+  if (sec < 86_400) return `${Math.round(sec / 3600)}h`;
+  return `${Math.round(sec / 86_400)}d`;
+}
+
 /** Compact AIOStreams-style stat card. */
 function Stat({
   label,
@@ -323,37 +332,55 @@ export default function Dashboard({
         </CardContent>
       </Card>
 
-      {/* Recent warnings (in-memory ring; aborts filtered) */}
+      {/* Recent activity (curated info + warnings, in-memory ring) */}
       <Box>
-        <CardHead title="Recent warnings" aside={`${recentLogs.length}`} />
+        <CardHead title="Recent activity" aside={`${recentLogs.length}`} />
         <Card>
           {recentLogs.length === 0 ? (
             <CardContent sx={{ p: 1.25, '&:last-child': { pb: 1.25 } }}>
-              <Typography variant="body2" color="text.secondary">No recent warnings.</Typography>
+              <Typography variant="body2" color="text.secondary">
+                No activity yet. NZB downloads, searches and playback appear here.
+              </Typography>
             </CardContent>
           ) : (
             <List dense disablePadding>
               {recentLogs.map((r, i) => (
-                <ListItem key={r.seq} divider={i < recentLogs.length - 1} sx={{ px: 1.25, py: 0.55 }}>
+                <ListItem
+                  key={r.seq}
+                  divider={i < recentLogs.length - 1}
+                  sx={{ px: 1.25, py: 0.55, gap: 0.75 }}
+                >
                   <Box
                     sx={{
                       width: 6,
                       height: 6,
                       borderRadius: '50%',
                       flexShrink: 0,
-                      mr: 1,
-                      bgcolor: r.level === 'error' ? 'error.main' : 'warning.main',
+                      bgcolor:
+                        r.level === 'error' ? 'error.main' : r.level === 'warn' ? 'warning.main' : 'secondary.main',
                     }}
                   />
                   <Typography
                     variant="caption"
                     component="span"
-                    sx={{ color: 'text.secondary', fontFamily: 'ui-monospace, monospace', mr: 0.75, flexShrink: 0 }}
+                    sx={{
+                      color: 'text.secondary',
+                      fontFamily: 'ui-monospace, monospace',
+                      fontSize: '0.62rem',
+                      flexShrink: 0,
+                    }}
                   >
                     {r.module}
                   </Typography>
-                  <Typography variant="caption" noWrap title={r.msg} sx={{ minWidth: 0 }}>
+                  <Typography variant="caption" noWrap title={r.msg} sx={{ minWidth: 0, flex: 1 }}>
                     {r.msg}
+                  </Typography>
+                  <Typography
+                    variant="caption"
+                    color="text.secondary"
+                    sx={{ flexShrink: 0, fontSize: '0.62rem', fontVariantNumeric: 'tabular-nums' }}
+                  >
+                    {fmtAgo(r.at)}
                   </Typography>
                 </ListItem>
               ))}
