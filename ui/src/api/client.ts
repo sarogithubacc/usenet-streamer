@@ -117,6 +117,17 @@ export interface RecentLog {
   msg: string;
 }
 
+export type ActivityRange = '24h' | '10d';
+
+export interface ActivityResponse {
+  range: ActivityRange;
+  since: number;
+  counts: Record<ActivityRange, number>;
+  entries: RecentLog[];
+  /** True when the newest entries exceed the per-range response cap. */
+  truncated: boolean;
+}
+
 export interface SystemStats {
   cpu: {
     systemPercent: number;
@@ -214,6 +225,8 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const apiClient = {
   stats: () => api<Stats>('/api/stats'),
+  activity: (range: ActivityRange) => api<ActivityResponse>(`/api/activity?range=${range}`),
+  clearActivity: () => api<{ cleared: number }>('/api/activity/clear', { method: 'POST' }),
   config: () => api<Config>('/api/config'),
   test: (kind: string, id: string) =>
     api<{ ok: boolean; message: string }>('/api/test', {

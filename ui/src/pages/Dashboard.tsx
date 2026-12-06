@@ -1,20 +1,32 @@
-import type { ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Alert,
   Box,
+  Button,
   Card,
   CardContent,
   Chip,
   CircularProgress,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogContentText,
+  DialogTitle,
   Divider,
+  IconButton,
   LinearProgress,
   List,
   ListItem,
   ListItemText,
+  Snackbar,
   Stack,
+  ToggleButton,
+  ToggleButtonGroup,
+  Tooltip,
   Typography,
 } from '@mui/material';
-import type { Stats } from '../api/client';
+import DeleteSweepOutlinedIcon from '@mui/icons-material/DeleteSweepOutlined';
+import { apiClient, type ActivityRange, type ActivityResponse, type Stats } from '../api/client';
 import LiveThroughput from '../components/LiveThroughput';
 
 const MB = 1024 * 1024;
@@ -155,6 +167,73 @@ export default function Dashboard({
   stats: Stats | null;
   error: string | null;
 }) {
+  const [range, setRange] = useState<ActivityRange>('24h');
+  const [activity, setActivity] = useState<ActivityResponse | null>(null);
+  const [activityError, setActivityError] = useState<string | null>(null);
+  const [activityLoading, setActivityLoading] = useState(true);
+  const [reload, setReload] = useState(0);
+  const [clearOpen, setClearOpen] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [toast, setToast] = useState<{ msg: string; severity: 'success' | 'error' } | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setActivity(null);
+    setActivityLoading(true);
+    setActivityError(null);
+    const load = () => {
+      apiClient
+        .activity(range)
+        .then((next) => {
+          if (cancelled) return;
+          setActivity(next);
+          setActivityError(null);
+        })
+        .catch((e: Error) => {
+          if (!cancelled) setActivityError(e.message);
+        })
+        .finally(() => {
+          if (!cancelled) setActivityLoading(false);
+        });
+    };
+    void load();
+    const t = window.setInterval(() => {
+      if (!document.hidden) load();
+    }, 5000);
+    const onVisible = () => {
+      if (!document.hidden) load();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      cancelled = true;
+      window.clearInterval(t);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [range, reload]);
+
+  // A filter change should always start at the newest entry.
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ top: 0 });
+  }, [range]);
+
+  const clearLogs = async () => {
+    setClearing(true);
+    try {
+      const { cleared } = await apiClient.clearActivity();
+      setClearOpen(false);
+      setToast({
+        msg: cleared ? `Cleared ${cleared} log ${cleared === 1 ? 'entry' : 'entries'}` : 'Logs were already empty',
+        severity: 'success',
+      });
+      setReload((n) => n + 1);
+    } catch (e) {
+      setToast({ msg: `Could not clear logs: ${(e as Error).message}`, severity: 'error' });
+    } finally {
+      setClearing(false);
+    }
+  };
+
   if (error) return <Alert severity="error" sx={{ py: 0 }}>Live stats unavailable: {error}</Alert>;
   if (!stats || !stats.tiles) {
     return (
@@ -164,14 +243,15 @@ export default function Dashboard({
     );
   }
 
-  const { tiles, streams, sessions, providers, cache, pool, totals, system, version, bandwidth, recentLogs, providersConfigured } = stats;
+  const { tiles, streams, sessions, providers, cache, pool, totals, system, version, bandwidth, providersConfigured } = stats;
   const lastMinuteBps = (tiles.bytesLastMinute || 0) / 60;
   const cacheQueries = cache.hits + cache.misses;
   const memRatio = system.memory.total > 0 ? system.memory.used / system.memory.total : 0;
   const cpuRatio = system.cpu.systemPercent / 100;
 
   return (
-    <Stack spacing={1.5}>
+    <>
+      <Stack spacing={1.5}>
       {!providersConfigured && (
         <Alert severity="info" sx={{ py: 0 }}>
           No Usenet provider is configured yet. Open <b>Setup</b> to add one.
@@ -332,59 +412,199 @@ export default function Dashboard({
         </CardContent>
       </Card>
 
-      {/* Recent activity (curated info + warnings, in-memory ring) */}
+      {/* Activity: scrollable, filterable, clearable */}
       <Box>
-        <CardHead title="Recent activity" aside={`${recentLogs.length}`} />
         <Card>
-          {recentLogs.length === 0 ? (
-            <CardContent sx={{ p: 1.25, '&:last-child': { pb: 1.25 } }}>
-              <Typography variant="body2" color="text.secondary">
-                No activity yet. NZB downloads, searches and playback appear here.
-              </Typography>
-            </CardContent>
-          ) : (
-            <List dense disablePadding>
-              {recentLogs.map((r, i) => (
-                <ListItem
-                  key={r.seq}
-                  divider={i < recentLogs.length - 1}
-                  sx={{ px: 1.25, py: 0.55, gap: 0.75 }}
+          <Stack
+            direction="row"
+            spacing={0.75}
+            sx={{
+              alignItems: 'center',
+              px: 1.25,
+              py: 0.75,
+              borderBottom: '1px solid',
+              borderColor: 'divider',
+              minHeight: 44,
+            }}
+          >
+            <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>Activity</Typography>
+            <Typography
+              variant="caption"
+              color="text.secondary"
+              sx={{ fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}
+            >
+              {activity
+                ? `${activity.counts[range].toLocaleString()}${activity.truncated ? '+' : ''} ${
+                    activity.counts[range] === 1 ? 'event' : 'events'
+                  }`
+                : '—'}
+            </Typography>
+            <Box sx={{ flex: 1 }} />
+            <ToggleButtonGroup
+              size="small"
+              exclusive
+              value={range}
+              onChange={(_, next: ActivityRange | null) => {
+                if (next) setRange(next);
+              }}
+              aria-label="Activity time range"
+              sx={{
+                '& .MuiToggleButton-root': {
+                  px: 1.1,
+                  py: 0.35,
+                  minHeight: 36,
+                  minWidth: 44,
+                  fontSize: '0.7rem',
+                  fontWeight: 700,
+                  textTransform: 'none',
+                  lineHeight: 1.2,
+                },
+              }}
+            >
+              <ToggleButton value="24h" aria-label="Last 24 hours">24h</ToggleButton>
+              <ToggleButton value="10d" aria-label="Last 10 days">10d</ToggleButton>
+            </ToggleButtonGroup>
+            <Tooltip title="Clear logs">
+              <span>
+                <IconButton
+                  size="small"
+                  aria-label="Clear activity logs"
+                  onClick={() => setClearOpen(true)}
+                  disabled={!activity || activity.counts[range] === 0}
+                  sx={{ width: 36, height: 36 }}
                 >
-                  <Box
+                  <DeleteSweepOutlinedIcon fontSize="small" />
+                </IconButton>
+              </span>
+            </Tooltip>
+          </Stack>
+
+          {activityLoading && <LinearProgress sx={{ height: 2 }} />}
+
+          {activityError ? (
+            <Stack direction="row" spacing={1} sx={{ alignItems: 'center', px: 1.25, py: 1.5 }}>
+              <Typography variant="body2" color="error" sx={{ flex: 1, minWidth: 0 }}>
+                Activity unavailable: {activityError}
+              </Typography>
+              <Button size="small" onClick={() => setReload((n) => n + 1)}>Retry</Button>
+            </Stack>
+          ) : activityLoading && !activity ? (
+            <Box sx={{ px: 1.25, py: 3, textAlign: 'center' }}>
+              <Typography variant="body2" color="text.secondary">Loading activity…</Typography>
+            </Box>
+          ) : !activity || activity.entries.length === 0 ? (
+            <Box sx={{ px: 1.25, py: 3, textAlign: 'center' }}>
+              <Typography variant="body2" color="text.secondary">
+                {range === '24h' ? 'No activity in the last 24 hours.' : 'No activity in the last 10 days.'}
+              </Typography>
+              <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.5 }}>
+                NZB downloads, searches and playback appear here.
+              </Typography>
+            </Box>
+          ) : (
+            <Box
+              ref={scrollRef}
+              role="log"
+              aria-label="Recent activity"
+              sx={{
+                maxHeight: { xs: 300, sm: 360 },
+                overflowY: 'auto',
+                overscrollBehavior: 'contain',
+                WebkitOverflowScrolling: 'touch',
+                scrollbarWidth: 'thin',
+                scrollbarColor: 'rgba(148, 163, 184, 0.4) transparent',
+                '&::-webkit-scrollbar': { width: 6 },
+                '&::-webkit-scrollbar-thumb': { bgcolor: 'divider', borderRadius: 99 },
+                '&::-webkit-scrollbar-track': { bgcolor: 'transparent' },
+              }}
+            >
+              <List dense disablePadding>
+                {activity.entries.map((r, i) => (
+                  <ListItem
+                    key={r.seq}
+                    divider={i < activity.entries.length - 1}
                     sx={{
-                      width: 6,
-                      height: 6,
-                      borderRadius: '50%',
-                      flexShrink: 0,
-                      bgcolor:
-                        r.level === 'error' ? 'error.main' : r.level === 'warn' ? 'warning.main' : 'secondary.main',
-                    }}
-                  />
-                  <Typography
-                    variant="caption"
-                    component="span"
-                    sx={{
-                      color: 'text.secondary',
-                      fontFamily: 'ui-monospace, monospace',
-                      fontSize: '0.62rem',
-                      flexShrink: 0,
+                      px: 1.25,
+                      py: 0.65,
+                      gap: 0.85,
+                      alignItems: 'flex-start',
+                      '&:hover': { bgcolor: 'action.hover' },
                     }}
                   >
-                    {r.module}
-                  </Typography>
-                  <Typography variant="caption" noWrap title={r.msg} sx={{ minWidth: 0, flex: 1 }}>
-                    {r.msg}
-                  </Typography>
-                  <Typography
-                    variant="caption"
-                    color="text.secondary"
-                    sx={{ flexShrink: 0, fontSize: '0.62rem', fontVariantNumeric: 'tabular-nums' }}
-                  >
-                    {fmtAgo(r.at)}
-                  </Typography>
-                </ListItem>
-              ))}
-            </List>
+                    <Box
+                      sx={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: '50%',
+                        flexShrink: 0,
+                        mt: '5px',
+                        bgcolor:
+                          r.level === 'error' ? 'error.main' : r.level === 'warn' ? 'warning.main' : 'secondary.main',
+                      }}
+                    />
+                    <Box sx={{ minWidth: 0, flex: 1 }}>
+                      <Stack direction="row" spacing={0.75} sx={{ alignItems: 'baseline', minWidth: 0 }}>
+                        <Typography
+                          variant="caption"
+                          component="span"
+                          sx={{
+                            color: 'text.secondary',
+                            fontFamily: 'ui-monospace, monospace',
+                            fontSize: '0.58rem',
+                            textTransform: 'uppercase',
+                            letterSpacing: '0.05em',
+                            bgcolor: 'action.hover',
+                            borderRadius: 0.5,
+                            px: 0.5,
+                            flexShrink: 0,
+                          }}
+                        >
+                          {r.module}
+                        </Typography>
+                        <Typography
+                          variant="caption"
+                          color="text.secondary"
+                          title={new Date(r.at).toLocaleString()}
+                          sx={{
+                            ml: 'auto',
+                            flexShrink: 0,
+                            fontSize: '0.62rem',
+                            fontVariantNumeric: 'tabular-nums',
+                          }}
+                        >
+                          {fmtAgo(r.at)}
+                        </Typography>
+                      </Stack>
+                      <Typography
+                        variant="caption"
+                        title={r.msg}
+                        sx={{
+                          display: '-webkit-box',
+                          mt: 0.15,
+                          WebkitLineClamp: 2,
+                          WebkitBoxOrient: 'vertical',
+                          overflow: 'hidden',
+                          lineHeight: 1.4,
+                          wordBreak: 'break-word',
+                        }}
+                      >
+                        {r.msg}
+                      </Typography>
+                    </Box>
+                  </ListItem>
+                ))}
+              </List>
+            </Box>
+          )}
+
+          {activity?.truncated && (
+            <Typography
+              variant="caption"
+              color="text.secondary"
+              sx={{ display: 'block', px: 1.25, py: 0.6, borderTop: '1px solid', borderColor: 'divider' }}
+            >
+              Showing the newest {activity.entries.length} of {activity.counts[range]}
+            </Typography>
           )}
         </Card>
       </Box>
@@ -447,6 +667,41 @@ export default function Dashboard({
           </Card>
         )}
       </Box>
-    </Stack>
+      </Stack>
+
+      <Dialog
+        open={clearOpen}
+        onClose={() => {
+          if (!clearing) setClearOpen(false);
+        }}
+        maxWidth="xs"
+        fullWidth
+      >
+        <DialogTitle>Clear activity logs?</DialogTitle>
+        <DialogContent>
+          <DialogContentText>
+            This removes all stored activity from the last 10 days, including download, playback and
+            error entries. This cannot be undone.
+          </DialogContentText>
+        </DialogContent>
+        <DialogActions sx={{ px: 2, pb: 1.5 }}>
+          <Button onClick={() => setClearOpen(false)} disabled={clearing}>Cancel</Button>
+          <Button onClick={clearLogs} color="error" variant="contained" disabled={clearing}>
+            {clearing ? 'Clearing…' : 'Clear logs'}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      <Snackbar
+        open={!!toast}
+        autoHideDuration={4000}
+        onClose={() => setToast(null)}
+        anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}
+      >
+        <Alert severity={toast?.severity ?? 'success'} onClose={() => setToast(null)} sx={{ py: 0 }}>
+          {toast?.msg}
+        </Alert>
+      </Snackbar>
+    </>
   );
 }

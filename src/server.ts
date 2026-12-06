@@ -16,7 +16,7 @@ import { SegmentCache } from './usenet/pool/segment-cache.js';
 import { StatsAccumulator } from './usenet/stats/accumulator.js';
 import { systemStats, versionInfo } from './system-stats.js';
 import { StatsStore } from './stats-store.js';
-import { recentLogs, recordActivity } from './logging/recent.js';
+import { recentLogs, recordActivity, seedRecentLogs, setActivityStore, clearRecentLogs, activityCount, ACTIVITY_RETENTION_MS } from './logging/recent.js';
 import { FileStream } from './usenet/pool/file-stream.js';
 import { parseNzb } from './usenet/nzb/parse.js';
 import {
@@ -60,12 +60,23 @@ const fmtSize = (n: number) =>
       : `${Math.max(1, Math.round(n / 1024))} KB`;
 /** Indexer host only: never put an NZB URL (and its API key) in the UI log. */
 const hostOf = (url: string) => { try { return new URL(url).host; } catch { return 'indexer'; } };
+/** One-decimal elapsed seconds (0.4s, 2.1s) for startup/download timings. */
+const elapsedSec = (startedAt: number) => `${((Date.now() - startedAt) / 1000).toFixed(1)}s`;
+/** Dashboard activity filters. */
+const ACTIVITY_WINDOWS = { '24h': 86_400_000, '10d': ACTIVITY_RETENTION_MS } as const;
+type ActivityRange = keyof typeof ACTIVITY_WINDOWS;
 const cacheGb = num(env.CACHE_GB, 2);
 const prefetch = Math.min(512, Math.max(1, Math.floor(num(env.PREFETCH, 32))));
 const cacheDir = env.CACHE_DIR ?? path.join(dataDir, 'cache');
 const cache = new SegmentCache({ arenaBytes: 64 * 1024 * 1024, diskBytes: cacheGb * 1024 ** 3,
   diskPath: cacheGb > 0 ? cacheDir : undefined, namespace: 'segments' });
 const statsStore = new StatsStore(path.join(dataDir, 'stats.db'));
+// Restore the dashboard's 10-day activity history, then mirror new entries.
+seedRecentLogs(statsStore.activity(Date.now() - ACTIVITY_RETENTION_MS, 5000));
+setActivityStore({
+  append: (entry) => statsStore.appendActivity(entry),
+  clear: () => statsStore.clearActivity(),
+});
 let pool: MultiProviderPool | undefined;
 let options = DEFAULT_ENGINE_OPTIONS;
 
@@ -187,6 +198,7 @@ function fetchNzb(nzbUrl: string): Promise<Buffer> {
   const running = nzbInFlight.get(nzbUrl);
   if (running) return running;
   const p = (async () => {
+    const started = Date.now();
     const cached = await cachedNzb(nzbUrl, false);
     if (cached) return cached;
     let lastStatus = 0;
@@ -203,7 +215,7 @@ function fetchNzb(nzbUrl: string): Promise<Buffer> {
           void fs.promises.mkdir(path.dirname(nzbCachePath(nzbUrl)), { recursive: true })
             .then(() => fs.promises.writeFile(nzbCachePath(nzbUrl), buf))
             .catch(() => {});
-          recordActivity('nzb', `Downloaded NZB from ${hostOf(nzbUrl)} · ${fmtSize(buf.length)}`);
+          recordActivity('nzb', `NZB downloaded · ${fmtSize(buf.length)} in ${elapsedSec(started)} · ${hostOf(nzbUrl)}`);
           return buf;
         }
         lastStatus = res.status;
@@ -225,14 +237,14 @@ function fetchNzb(nzbUrl: string): Promise<Buffer> {
     const stale = await cachedNzb(nzbUrl, true);
     if (stale) {
       logger.warn({ url: nzbUrl, lastStatus, err: lastErr }, 'NZB fetch failed; using cached copy');
-      recordActivity('nzb', `NZB download failed; using cached copy${lastStatus ? ` (HTTP ${lastStatus})` : ''}`, 'warn');
+      recordActivity('nzb', `NZB download failed · using cached copy${lastStatus ? ` (HTTP ${lastStatus})` : ''} after ${elapsedSec(started)}`, 'warn');
       return stale;
     }
     if (lastStatus && !lastErr) {
-      recordActivity('nzb', `NZB download failed from ${hostOf(nzbUrl)} · HTTP ${lastStatus}`, 'error');
+      recordActivity('nzb', `NZB download failed · HTTP ${lastStatus} after ${elapsedSec(started)} · ${hostOf(nzbUrl)}`, 'error');
       throw new HttpError(`NZB fetch failed: ${lastStatus} (indexer rate limit, try again shortly)`, lastStatus === 429 ? 503 : 502);
     }
-    recordActivity('nzb', `NZB download failed from ${hostOf(nzbUrl)} · ${(lastErr as Error)?.message ?? 'network error'}`, 'error');
+    recordActivity('nzb', `NZB download failed · ${(lastErr as Error)?.message ?? 'network error'} after ${elapsedSec(started)} · ${hostOf(nzbUrl)}`, 'error');
     throw new HttpError(`NZB fetch failed: ${(lastErr as Error)?.message ?? 'network error'}`, 503);
   })();
   nzbInFlight.set(nzbUrl, p);
@@ -301,10 +313,18 @@ function archiveHolePolicy(
 }
 
 async function addNzb(nzbUrl: string): Promise<Session> {
+  const started = Date.now();
   if (!/^https?:\/\//i.test(nzbUrl)) throw new HttpError('NZB link must start with http:// or https://', 400);
   const nzb = await parseNzbCached(nzbUrl);
   const existing = sessions.get(nzb.hash);
-  if (existing) { existing.last = Date.now(); rememberSession(existing); return existing; }
+  if (existing) {
+    // Log a genuine replay, not every player/seek retry (serve() updates last).
+    if (Date.now() - existing.last > 10_000)
+      recordActivity('play', `Stream resumed in ${elapsedSec(started)} · "${existing.filename}" · ${fmtSize(existing.size)}`);
+    existing.last = Date.now();
+    rememberSession(existing);
+    return existing;
+  }
   const pending = pendingExtractions.get(nzb.hash);
   if (pending) return pending;
 
@@ -376,7 +396,7 @@ async function addNzb(nzbUrl: string): Promise<Session> {
         { hash: nzb.hash, file: s.filename, size: s.size },
         'joined numeric-split session opened'
       );
-      recordActivity('play', `Opened "${s.filename}" · ${fmtSize(s.size)} · joined files`);
+      recordActivity('play', `Stream started in ${elapsedSec(started)} · "${s.filename}" · ${fmtSize(s.size)} · joined files`);
       return s;
     }
   }
@@ -409,7 +429,7 @@ async function addNzb(nzbUrl: string): Promise<Session> {
         );
         recordActivity(
           'play',
-          `Opened "${s.filename}" · ${fmtSize(s.size)}${opened.cached ? ' · cached layout' : ' · archive'}`
+          `Stream started in ${elapsedSec(started)} · "${s.filename}" · ${fmtSize(s.size)}${opened.cached ? ' · cached layout' : ' · archive'}`
         );
         return s;
       } catch (archiveErr) {
@@ -475,7 +495,7 @@ async function addNzb(nzbUrl: string): Promise<Session> {
   sessions.set(nzb.hash, s);
   rememberSession(s);
   logger.info({ hash: nzb.hash, file: s.filename, size: s.size }, 'session opened');
-  recordActivity('play', `Opened "${s.filename}" · ${fmtSize(s.size)}`);
+  recordActivity('play', `Stream started in ${elapsedSec(started)} · "${s.filename}" · ${fmtSize(s.size)}`);
   return s;
 }
 
@@ -722,7 +742,7 @@ const server = http.createServer(async (req, res) => {
           .sort((a, b) => resOf(b.title) - resOf(a.title) || b.size - a.size)
           .slice(0, cfg.settings.maxResults);
       } catch (err) {
-        recordActivity('search', `Lookup failed for ${id} · ${(err as Error)?.message ?? 'unknown error'}`, 'error');
+        recordActivity('search', `Lookup failed after ${elapsedSec(started)} · ${id} · ${(err as Error)?.message ?? 'unknown error'}`, 'error');
         throw err;
       }
       const base = origin(req);
@@ -731,7 +751,7 @@ const server = http.createServer(async (req, res) => {
       const blocked = hits.length - visible.length;
       recordActivity(
         'search',
-        `${type === 'movie' ? 'Movie' : 'Series'} ${id} · ${visible.length} stream${visible.length === 1 ? '' : 's'}${blocked ? ` · ${blocked} blocked` : ''} · ${((Date.now() - started) / 1000).toFixed(1)}s`,
+        `${type === 'movie' ? 'Movie' : 'Series'} ${id} · ${visible.length} stream${visible.length === 1 ? '' : 's'} in ${elapsedSec(started)}${blocked ? ` · ${blocked} blocked` : ''}`,
         visible.length ? 'info' : 'warn'
       );
       return json(res, 200, { streams: visible.map((h, i) => {
@@ -789,13 +809,14 @@ const server = http.createServer(async (req, res) => {
       const label = kind === 'provider'
         ? ((target as Prov).name || (target as Prov).host)
         : ((target as Idx).name || hostOf((target as Idx).url));
+      const started = Date.now();
       try {
         const message = await (kind === 'provider' ? testProvider(target as Prov) : testIndexer(target as Idx));
-        recordActivity(kind, `${kind === 'provider' ? 'Provider' : 'Indexer'} "${label}" connected`);
+        recordActivity(kind, `${kind === 'provider' ? 'Provider' : 'Indexer'} "${label}" connected in ${elapsedSec(started)}`);
         return json(res, 200, { ok: true, message });
       } catch (err) {
         const message = (err as Error)?.message ?? 'unknown error';
-        recordActivity(kind, `${kind === 'provider' ? 'Provider' : 'Indexer'} "${label}" failed · ${message}`, 'error');
+        recordActivity(kind, `${kind === 'provider' ? 'Provider' : 'Indexer'} "${label}" failed after ${elapsedSec(started)} · ${message}`, 'error');
         // Invalid credentials/URL is user-fixable input, not a server fault.
         throw new HttpError(message, 422);
       }
@@ -811,19 +832,40 @@ const server = http.createServer(async (req, res) => {
       if (!hits.length && errors.length) {
         recordActivity(
           'search',
-          `Search "${q || 'everything'}" failed · ${errors.length} indexer error${errors.length === 1 ? '' : 's'} · ${errors[0]}`,
+          `Search "${q || 'everything'}" failed after ${secs}s · ${errors.length} indexer error${errors.length === 1 ? '' : 's'} · ${errors[0]}`,
           'error'
         );
         return json(res, 502, { error: errors.join('; ') });
       }
       recordActivity(
         'search',
-        `Search "${q || 'everything'}" · ${hits.length} result${hits.length === 1 ? '' : 's'}${errors.length ? ` · ${errors.length} indexer error${errors.length === 1 ? '' : 's'}` : ''} · ${secs}s`,
+        `Search "${q || 'everything'}" · ${hits.length} result${hits.length === 1 ? '' : 's'} in ${secs}s${errors.length ? ` · ${errors.length} indexer error${errors.length === 1 ? '' : 's'}` : ''}`,
         errors.length ? 'warn' : 'info'
       );
       return json(res, 200, hits);
     }
     if (p === '/api/sessions') return json(res, 200, [...sessions.values()].sort((a, b) => b.last - a.last).map(info));
+    // Activity feed: filtered, newest-first, with counts for both tabs.
+    if (p === '/api/activity') {
+      const now = Date.now();
+      const range: ActivityRange = url.searchParams.get('range') === '10d' ? '10d' : '24h';
+      const counts = {
+        '24h': activityCount(now - ACTIVITY_WINDOWS['24h']),
+        '10d': activityCount(now - ACTIVITY_WINDOWS['10d']),
+      };
+      const limit = range === '10d' ? 1000 : 500;
+      const entries = recentLogs(limit, undefined, now - ACTIVITY_WINDOWS[range]);
+      return json(res, 200, {
+        range,
+        since: now - ACTIVITY_WINDOWS[range],
+        counts,
+        entries,
+        truncated: entries.length < counts[range],
+      });
+    }
+    if (p === '/api/activity/clear' && req.method === 'POST') {
+      return json(res, 200, { cleared: clearRecentLogs() });
+    }
     if (p === '/api/stats') {
       maybeSnapshot();
       let currentPool: MultiProviderPool | undefined;

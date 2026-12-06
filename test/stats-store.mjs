@@ -55,6 +55,31 @@ try {
   check('trackedSince is the earliest recorded day', s.trackedSince === '2026-12-01');
   check('30-day cache hit rate uses only the 30-day window', s.cacheLast30.hits === 3 && s.cacheLast30.misses === 1);
   b.close();
+
+  // 3) Activity persists, filters by time, clears, and prunes beyond 10 days.
+  const activityFile = path.join(dir, 'activity.db');
+  const now = Date.now();
+  const c = new StatsStore(activityFile);
+  c.appendActivity({ at: now, level: 'info', module: 'nzb', msg: 'NZB downloaded · 1 MB in 0.4s' });
+  c.appendActivity({ at: now - 2 * 86_400_000, level: 'warn', module: 'search', msg: 'Search failed' });
+  check('activity counts both retained rows', c.activityCount(0) === 2);
+  check('activity 24h filter excludes older rows', c.activity(now - 86_400_000, 10).length === 1);
+  check('activity returns newest first', c.activity(0, 10)[0].module === 'nzb');
+  c.close();
+
+  const c2 = new StatsStore(activityFile);
+  check('activity survives a restart', c2.activityCount(0) === 2);
+  check('activity clear reports removed rows', c2.clearActivity() === 2 && c2.activityCount(0) === 0);
+  c2.close();
+
+  // Old rows are pruned when the store opens.
+  const raw = new DatabaseSync(activityFile);
+  raw.prepare('INSERT INTO activity (at, level, module, msg) VALUES (?, ?, ?, ?)')
+    .run(now - 11 * 86_400_000, 'error', 'server', 'stale');
+  raw.close();
+  const c3 = new StatsStore(activityFile);
+  check('activity prunes rows older than 10 days', c3.activityCount(0) === 0);
+  c3.close();
 } catch (err) {
   console.error('FAIL', err instanceof Error ? err.message : String(err));
   fails++;

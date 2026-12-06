@@ -440,7 +440,17 @@ check('api stats reports tracking start', typeof stats.bandwidth.trackedSince ==
 check('api stats lists recent sessions', Array.isArray(stats.sessions) && stats.sessions.length > 0);
 check('api stats has recent logs array', Array.isArray(stats.recentLogs) && stats.recentLogs.length > 0);
 check('recent activity records playback/NZB info', stats.recentLogs.some((l) => l.level === 'info'));
+check('activity entries include timing', stats.recentLogs.some((l) => l.level === 'info' && /\d+\.\d+s/.test(l.msg)));
 check('api stats reports provider configured', stats.providersConfigured === true);
+const a24 = await (await fetch(`${base}/api/activity?range=24h&key=k`)).json();
+const a10 = await (await fetch(`${base}/api/activity?range=10d&key=k`)).json();
+check('api activity 24h returns entries and counts', a24.range === '24h' && a24.entries.length > 0 && a24.counts['24h'] >= a24.entries.length);
+check('api activity 10d includes the 24h window', a10.range === '10d' && a10.counts['10d'] >= a10.counts['24h'] && a10.entries.length > 0);
+check('api activity is newest first', a10.entries[0].at >= a10.entries[a10.entries.length - 1].at);
+const cleared = await post('/api/activity/clear', {});
+check('api activity clear removes rows', cleared.cleared > 0);
+const afterClear = await (await fetch(`${base}/api/activity?range=10d&key=k`)).json();
+check('api activity empty after clear', afterClear.entries.length === 0 && afterClear.counts['24h'] === 0 && afterClear.counts['10d'] === 0);
 console.log('NNTP BODY commands issued:', bodyCount);
 console.log(fails ? `${fails} FAILED` : 'ALL PASSED');
 process.exit(fails ? 1 : 0);

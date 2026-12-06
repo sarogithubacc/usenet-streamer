@@ -40,6 +40,14 @@ export interface StoredSession {
   lastAt: number;
 }
 
+export interface StoredActivity {
+  seq: number;
+  at: number;
+  level: 'info' | 'warn' | 'error';
+  module: string;
+  msg: string;
+}
+
 interface DailyRow {
   day: string;
   bytes_downloaded: number;
@@ -58,6 +66,10 @@ interface SessionRow {
 
 const DAY_MS = 86_400_000;
 const SESSION_RETENTION_DAYS = 30;
+/** Match the dashboard's longest activity filter. */
+const ACTIVITY_RETENTION_DAYS = 10;
+/** Safety cap for pathological warning storms; the UI only reads the newest. */
+const ACTIVITY_MAX_ROWS = 10_000;
 
 function startOfDay(d: Date): Date {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate());
@@ -79,6 +91,8 @@ export class StatsStore {
   private db: DatabaseSync | null = null;
   private last: StatsCounters | null = null;
   private closed = false;
+  private activityWrites = 0;
+  private lastActivityPrune = 0;
 
   constructor(file: string) {
     try {
@@ -108,6 +122,15 @@ export class StatsStore {
         );
         CREATE INDEX IF NOT EXISTS recent_sessions_last_at
           ON recent_sessions(last_at DESC);
+        CREATE TABLE IF NOT EXISTS activity (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          at INTEGER NOT NULL,
+          level TEXT NOT NULL,
+          module TEXT NOT NULL,
+          msg TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS activity_at
+          ON activity(at DESC);
       `);
       // Older builds stored the source NZB URL here, which may embed an
       // indexer API key. It is display-unused now; drop it when supported.
@@ -116,6 +139,7 @@ export class StatsStore {
       this.harden(file);
       this.db = db;
       this.pruneSessions();
+      this.pruneActivity();
     } catch (err) {
       console.warn(`[warn] stats-store: disabled (${(err as Error).message})`);
       this.db = null;
@@ -312,6 +336,89 @@ export class StatsStore {
       this.db
         .prepare('DELETE FROM recent_sessions WHERE last_at < ?')
         .run(Date.now() - maxAgeDays * DAY_MS);
+    } catch {
+      // ignore
+    }
+  }
+
+  /** Persist one already-scrubbed dashboard activity row. */
+  appendActivity(e: { at: number; level: string; module: string; msg: string }): void {
+    if (!this.db) return;
+    try {
+      this.db
+        .prepare('INSERT INTO activity (at, level, module, msg) VALUES (?, ?, ?, ?)')
+        .run(e.at, e.level, e.module, e.msg);
+      this.activityWrites++;
+      // Pruning is cheap with the at index but not needed on every entry.
+      if (this.activityWrites % 100 === 0 || Date.now() - this.lastActivityPrune > 3_600_000) {
+        this.lastActivityPrune = Date.now();
+        this.pruneActivity();
+      }
+    } catch {
+      // Cosmetic history only.
+    }
+  }
+
+  /** Newest-first persisted activity at or after `since`. */
+  activity(since: number, limit = 1000): StoredActivity[] {
+    if (!this.db) return [];
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT seq, at, level, module, msg
+           FROM activity WHERE at >= ? ORDER BY at DESC, seq DESC LIMIT ?`
+        )
+        .all(since, Math.min(5000, Math.max(1, Math.floor(limit)))) as unknown as StoredActivity[];
+      return rows.map((r) => ({
+        seq: Number(r.seq),
+        at: Number(r.at),
+        level: r.level === 'warn' || r.level === 'error' ? r.level : 'info',
+        module: String(r.module),
+        msg: String(r.msg),
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  /** Count retained activity at or after `since`. */
+  activityCount(since: number): number {
+    if (!this.db) return 0;
+    try {
+      const row = this.db
+        .prepare('SELECT COUNT(*) AS n FROM activity WHERE at >= ?')
+        .get(since) as unknown as { n: number } | undefined;
+      return Number(row?.n ?? 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  /** Delete all persisted activity; returns the number of removed rows. */
+  clearActivity(): number {
+    if (!this.db) return 0;
+    try {
+      const res = this.db.prepare('DELETE FROM activity').run();
+      return Number(res.changes);
+    } catch {
+      return 0;
+    }
+  }
+
+  /** Drop activity outside the dashboard's 10-day window, then cap the row count. */
+  pruneActivity(maxAgeDays = ACTIVITY_RETENTION_DAYS): void {
+    if (!this.db) return;
+    try {
+      this.db
+        .prepare('DELETE FROM activity WHERE at < ?')
+        .run(Date.now() - maxAgeDays * DAY_MS);
+      this.db
+        .prepare(
+          `DELETE FROM activity WHERE seq NOT IN (
+             SELECT seq FROM activity ORDER BY at DESC, seq DESC LIMIT ?
+           )`
+        )
+        .run(ACTIVITY_MAX_ROWS);
     } catch {
       // ignore
     }

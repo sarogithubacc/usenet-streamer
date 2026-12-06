@@ -58,6 +58,10 @@ try {
   check('no-provider zero bandwidth', s.bandwidth.today.downloaded === 0 && s.bandwidth.month.downloaded === 0);
   check('no-provider system/version still live', s.system.cpu.cores > 0 && !!s.version.node);
   check('no-provider recent logs array', Array.isArray(s.recentLogs));
+  const activity = await (await fetch(`${base}/api/activity?range=24h&key=${key}`)).json();
+  check('no-provider activity is empty', Array.isArray(activity.entries) && activity.entries.length === 0 && activity.counts['10d'] === 0);
+  const clearEmpty = await (await fetch(`${base}/api/activity/clear?key=${key}`, { method: 'POST' })).json();
+  check('no-provider clear is a no-op', clearEmpty.cleared === 0);
   const page = await fetch(`${base}/${key}`);
   check('no-provider UI shell still served', page.status === 200);
 } catch (err) {
