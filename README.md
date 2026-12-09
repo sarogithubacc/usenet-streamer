@@ -29,7 +29,7 @@ Settings live in the `data` volume (`/data/config.json`, `/data/stats.db`, also 
 ## Limitations / not yet
 - Compressed/solid/unsupported archive layouts may be unstreamable; random-access streaming works best for stored archives.
 - PAR2 Reed-Solomon repair is not implemented; small missing parts are zero-filled under strict caps, and PAR2 is used for filename recovery only.
-- Dead releases are blocklisted after they fail, but releases are not pre-checked before listing.
+- Dead releases are blocklisted after they fail, and listing STAT-samples each release and drops ones whose sampled articles are all absent (leading candidates inline under a short budget, the rest in the background). This catches missing articles; it does not prove a release is streamable, so unsupported layouts still fail at play.
 - First open of an archive release may take longer while headers/fragments are parsed and initial segments are fetched.
 
 ## Test

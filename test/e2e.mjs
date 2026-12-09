@@ -207,6 +207,9 @@ const nzbXml = `<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.new
 // Same file, but the first two articles are dead on every provider.
 const deadIds = ['dead0@test', 'dead1@test', ...ids.slice(2)];
 const deadNzbXml = `<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="a@b" date="1700000000" subject="[1/1] - &quot;Dead.Head.1080p.mkv&quot; yEnc (1/${nParts})"><groups><group>alt.binaries.test</group></groups><segments>${deadIds.map((id, i) => `<segment bytes="${PART}" number="${i + 1}">${id}</segment>`).join('')}</segments></file></nzb>`;
+// Every article gone on every provider: listing-time pre-check must drop it.
+const goneIds = Array.from({ length: nParts }, (_, i) => `gone${i + 1}@test`);
+const allDeadNzbXml = `<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="a@b" date="1700000000" subject="[1/1] - &quot;Dead.Release.2160p.mkv&quot; yEnc (1/${nParts})"><groups><group>alt.binaries.test</group></groups><segments>${goneIds.map((id, i) => `<segment bytes="${PART}" number="${i + 1}">${id}</segment>`).join('')}</segments></file></nzb>`;
 // Obfuscated post: the subject filename carries no useful extension; playback
 // must identify the Matroska magic in the first article and serve it as video.
 const obfNzbXml = `<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="a@b" date="1700000000" subject="[1/1] - &quot;a8f3c9d2e1&quot; yEnc (1/${nParts})"><groups><group>alt.binaries.test</group></groups><segments>${ids.map((id, i) => `<segment bytes="${PART}" number="${i + 1}">${id}</segment>`).join('')}</segments></file></nzb>`;
@@ -238,12 +241,12 @@ let xFetches = 0;
 const nzbSrv = http.createServer((q, r) => {
   nzbFetches++;
   if (q.url.endsWith('/x.nzb')) xFetches++;
-  const xml = q.url.includes('par2') ? par2NzbXml : q.url.includes('arcdead') ? bigDeadXml : q.url.includes('dead') ? deadNzbXml : q.url.includes('obf') ? obfNzbXml : q.url.includes('split') ? splitNzbXml : q.url.includes('arc') ? arcNzbXml : q.url.includes('rar2') ? rar2NzbXml : q.url.includes('rar') ? rarNzbXml : q.url.includes('pair') ? pairNzbXml : nzbXml;
+  const xml = q.url.includes('par2') ? par2NzbXml : q.url.includes('arcdead') ? bigDeadXml : q.url.includes('alldead') ? allDeadNzbXml : q.url.includes('dead') ? deadNzbXml : q.url.includes('obf') ? obfNzbXml : q.url.includes('split') ? splitNzbXml : q.url.includes('arc') ? arcNzbXml : q.url.includes('rar2') ? rar2NzbXml : q.url.includes('rar') ? rarNzbXml : q.url.includes('pair') ? pairNzbXml : nzbXml;
   r.writeHead(200, { 'Content-Type': 'application/x-nzb' }).end(xml);
 });
 await new Promise((r) => nzbSrv.listen(11920, r));
 
-Object.assign(process.env, { NNTP_HOST: '127.0.0.1', NNTP_PORT: '11919', NNTP_TLS: '0', NNTP_USER: 'u', NNTP_PASS: 'p', NNTP_CONNS: '4', PORT: '8788', CACHE_GB: '0', KEY: 'k', DATA_DIR: '/tmp/ms-data-' + Date.now() });
+Object.assign(process.env, { NNTP_HOST: '127.0.0.1', NNTP_PORT: '11919', NNTP_TLS: '0', NNTP_USER: 'u', NNTP_PASS: 'p', NNTP_CONNS: '4', PORT: '8788', CACHE_GB: '0', KEY: 'k', DATA_DIR: '/tmp/ms-data-' + Date.now(), CINEMETA_URL: 'http://127.0.0.1:11922', PRECHECK_SYNC: '2', PRECHECK_BUDGET_MS: '2500' });
 await import('../dist/server.js');
 await new Promise((r) => setTimeout(r, 300));
 
@@ -272,8 +275,23 @@ check('suffix range -1000', Buffer.from(await suffix.arrayBuffer()).equals(data.
 const bad = await fetch(base + loc, { headers: { Range: `bytes=${FILE_SIZE + 5}-` } });
 check('out-of-range -> 416', bad.status === 416);
 // Setup API + mock Newznab indexer + Stremio manifest
-const nab = http.createServer((q, r) => r.writeHead(200, { 'Content-Type': 'application/xml' }).end(q.url.includes('t=caps') ? '<?xml version="1.0"?><caps><server title="mock"/></caps>' : `<?xml version="1.0"?><rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel><item><title>Show.S01E01.1080p</title><link>http://127.0.0.1:11920/x.nzb</link><pubDate>Mon, 30 Nov 2026 00:00:00 +0000</pubDate><enclosure url="http://127.0.0.1:11920/x.nzb" length="2345678" type="application/x-nzb"/></item></channel></rss>`));
+const nab = http.createServer((q, r) => {
+  if (q.url.includes('t=caps')) {
+    return r.writeHead(200, { 'Content-Type': 'application/xml' }).end('<?xml version="1.0"?><caps><server title="mock"/></caps>');
+  }
+  const item = (title, size, url) => `<item><title>${title}</title><link>${url}</link><pubDate>Mon, 30 Nov 2026 00:00:00 +0000</pubDate><enclosure url="${url}" length="${size}" type="application/x-nzb"/></item>`;
+  const items = q.url.includes('imdbid=999')
+    ? item('Dead.Release.2160p', 2345678, 'http://127.0.0.1:11920/alldead.nzb') +
+      item('Good.Release.1080p', 2345678, 'http://127.0.0.1:11920/x.nzb')
+    : item('Show.S01E01.1080p', 2345678, 'http://127.0.0.1:11920/x.nzb');
+  r.writeHead(200, { 'Content-Type': 'application/xml' }).end(`<?xml version="1.0"?><rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel>${items}</channel></rss>`);
+});
 await new Promise((r) => nab.listen(11921, r));
+// Minimal Cinemeta replacement so the addon /stream route resolves without
+// the public internet (which CI may not have).
+const cinemeta = http.createServer((q, r) =>
+  r.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ meta: { name: 'Precheck Test', year: '2026' } })));
+await new Promise((r) => cinemeta.listen(11922, r));
 const post = (p, b) => fetch(`${base}${p}?key=k`, { method: 'POST', body: JSON.stringify(b) }).then((r) => r.json());
 const c = await post('/api/save', { kind: 'indexer', item: { name: 'mock', url: 'http://127.0.0.1:11921', apiKey: 'secret' } });
 check('indexer saved, key not leaked', c.indexers.length === 1 && !JSON.stringify(c).includes('secret'));
@@ -281,6 +299,13 @@ const ix = c.indexers[0].id;
 check('indexer test', (await post('/api/test', { kind: 'indexer', id: ix })).message === 'Connected');
 const found = await (await fetch(`${base}/api/search?q=show&key=k`)).json();
 check('search via indexer', found.length === 1 && found[0].size === 2345678 && found[0].indexer === 'mock');
+// Addon listing pre-check: a release whose sampled articles are absent on
+// every provider must be dropped before it is offered; the live release stays.
+const listing = await (await fetch(`${base}/stream/movie/tt999.json?key=k`)).json();
+check(
+  'listing pre-check drops dead release',
+  Array.isArray(listing.streams) && listing.streams.length === 1 && /Good\.Release/.test(listing.streams[0].title)
+);
 // Editing keeps the stored secret when the field is left blank.
 const editedIx = await post('/api/save', { kind: 'indexer', item: { id: ix, name: 'mock-renamed', url: 'http://127.0.0.1:11921', apiKey: '' } });
 check('indexer edit keeps stored key', editedIx.indexers[0].id === ix && editedIx.indexers[0].name === 'mock-renamed' && editedIx.indexers[0].hasKey === true && !('apiKey' in editedIx.indexers[0]));

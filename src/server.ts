@@ -42,7 +42,9 @@ import { NotStreamableError, ArchiveEncryptedError, ArchiveBadPasswordError } fr
 import { NzbScanError } from './usenet/nzb/scan.js';
 import {
   isBlockedUrl, markBlockedUrl, loadHoles, queueHoleSave, clearBlocklist,
+  getPrecheck, setPrecheck, clearPrechecks,
 } from './release-store.js';
+import { precheckNzb } from './usenet/precheck.js';
 import type { SeekableStream } from './usenet/pool/file-stream.js';
 import type { Nzb, NzbFile } from './usenet/nzb/model.js';
 
@@ -97,6 +99,102 @@ function resetPool() {
   }
   pool = undefined;
   sessions.clear();
+}
+
+// ---- listing-time release pre-check ---------------------------------------
+// STAT a spread of articles before offering a release, so dead posts are not
+// listed. Leading candidates are checked inline under a tight budget (verdicts
+// are cached, so repeat listings are instant); the rest are verified in the
+// background and dropped from the next listing.
+const precheckOn = (env.PRECHECK ?? '1') !== '0';
+const precheckSync = Math.max(0, Math.min(8, Math.floor(num(env.PRECHECK_SYNC, 2))));
+const precheckBudgetMs = Math.max(200, Math.min(10_000, num(env.PRECHECK_BUDGET_MS, 1_500)));
+const precheckBackground = Math.max(0, Math.min(16, Math.floor(num(env.PRECHECK_BACKGROUND, 8))));
+const precheckInflight = new Map<string, Promise<'ok' | 'dead' | 'unknown'>>();
+const precheckQueue: string[] = [];
+let precheckRunning = 0;
+
+/** Reject as soon as `signal` aborts, leaving the underlying work to finish. */
+function abortable<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return p;
+  if (signal.aborted) return Promise.reject(new Error('aborted'));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new Error('aborted'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    p.then(
+      (v) => { signal.removeEventListener('abort', onAbort); resolve(v); },
+      (e) => { signal.removeEventListener('abort', onAbort); reject(e); }
+    );
+  });
+}
+
+async function runPrecheck(
+  nzbUrl: string,
+  signal?: AbortSignal
+): Promise<'ok' | 'dead' | 'unknown'> {
+  try {
+    const nzb = await abortable(parseNzbCached(nzbUrl), signal);
+    const result = await precheckNzb(nzb, getPool(), signal);
+    // Never persist a verdict cut short by the inline budget; let the
+    // background pass retry it instead of suppressing checks for 10 minutes.
+    if (!signal?.aborted) setPrecheck(nzbUrl, result);
+    return result.verdict;
+  } catch {
+    // No provider, expired budget, or transient failure: keep the release.
+    return 'unknown';
+  }
+}
+
+function pumpPrecheck(): void {
+  while (precheckRunning < 2 && precheckQueue.length) {
+    const nzbUrl = precheckQueue.shift()!;
+    if (getPrecheck(nzbUrl) || precheckInflight.has(nzbUrl)) continue;
+    precheckRunning++;
+    const p = runPrecheck(nzbUrl).finally(() => {
+      precheckRunning--;
+      precheckInflight.delete(nzbUrl);
+      pumpPrecheck();
+    });
+    precheckInflight.set(nzbUrl, p);
+    void p;
+  }
+}
+
+/** Queue background checks, bounded so a catalog refresh cannot storm STATs. */
+function schedulePrecheck(urls: string[]): void {
+  let queued = 0;
+  for (const nzbUrl of urls) {
+    if (queued >= precheckBackground || precheckQueue.length >= 64) break;
+    if (getPrecheck(nzbUrl) || precheckInflight.has(nzbUrl) || precheckQueue.includes(nzbUrl)) continue;
+    precheckQueue.push(nzbUrl);
+    queued++;
+  }
+  pumpPrecheck();
+}
+
+/**
+ * Drop releases whose cached verdict is `dead`, inline-check the leading
+ * candidates, and queue the rest for background verification.
+ */
+async function precheckListing(urls: string[]): Promise<{ dead: Set<string> }> {
+  const dead = new Set<string>();
+  const uncached: string[] = [];
+  for (const nzbUrl of urls) {
+    const verdict = getPrecheck(nzbUrl)?.verdict;
+    if (verdict === 'dead') dead.add(nzbUrl);
+    else if (!verdict) uncached.push(nzbUrl);
+  }
+  if (!precheckOn || !cfg.providers.length) return { dead };
+
+  const inline = Math.min(precheckSync, uncached.length);
+  if (inline > 0) {
+    const batch = uncached.slice(0, inline);
+    const signal = AbortSignal.timeout(precheckBudgetMs);
+    const verdicts = await Promise.all(batch.map((u) => runPrecheck(u, signal)));
+    verdicts.forEach((v, i) => { if (v === 'dead') dead.add(batch[i]); });
+  }
+  schedulePrecheck(uncached);
+  return { dead };
 }
 
 /** Fold the current accumulators into the SQLite daily rollup. */
@@ -749,17 +847,23 @@ const server = http.createServer(async (req, res) => {
       // Blocklisted (proven unplayable) releases are not offered again.
       const visible = hits.filter((h) => !isBlockedUrl(h.nzb));
       const blocked = hits.length - visible.length;
+      // Dead releases are also filtered before listing: cached verdicts
+      // immediately, the leading candidates inline under a budget, the rest in
+      // the background for the next lookup.
+      const { dead } = await precheckListing(visible.map((h) => h.nzb));
+      const offered = dead.size ? visible.filter((h) => !dead.has(h.nzb)) : visible;
+      const deadCount = visible.length - offered.length;
       recordActivity(
         'search',
-        `${type === 'movie' ? 'Movie' : 'Series'} ${id} · ${visible.length} stream${visible.length === 1 ? '' : 's'} in ${elapsedSec(started)}${blocked ? ` · ${blocked} blocked` : ''}`,
-        visible.length ? 'info' : 'warn'
+        `${type === 'movie' ? 'Movie' : 'Series'} ${id} · ${offered.length} stream${offered.length === 1 ? '' : 's'} in ${elapsedSec(started)}${blocked ? ` · ${blocked} blocked` : ''}${deadCount ? ` · ${deadCount} dead` : ''}`,
+        offered.length ? 'info' : 'warn'
       );
-      return json(res, 200, { streams: visible.map((h, i) => {
+      return json(res, 200, { streams: offered.map((h, i) => {
         const r = resOf(h.title);
         // The token carries this release first, then a few nearby alternatives,
         // so a dead/invalid release fails over inside /play instead of ending
         // playback. Cached NZBs make the first attempt cheap.
-        const candidates = visible.slice(i, i + 5).map((x) => x.nzb);
+        const candidates = offered.slice(i, i + 5).map((x) => x.nzb);
         return { name: `Usenet Streaming${r ? '\n' + r + 'p' : ''}`,
           title: `${h.title}\n${(h.size / 2 ** 30).toFixed(2)} GB  ${h.indexer}`,
           url: `${base}/${KEY}/play?n=${playToken(candidates)}`,
@@ -952,7 +1056,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === '/api/add') return json(res, 200, info(await addNzb(url.searchParams.get('nzb') ?? '')));
     if (p === '/api/blocked' && req.method === 'POST')
-      return json(res, 200, { cleared: clearBlocklist() });
+      return json(res, 200, { cleared: clearBlocklist(), prechecks: clearPrechecks() });
 
     // ---- Playback ----
     if (p === '/play') { // add the NZB, then redirect to the byte-serving URL

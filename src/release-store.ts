@@ -218,3 +218,90 @@ export function clearBlocklist(): number {
   }
   return n;
 }
+
+// ---- release pre-check verdicts ------------------------------------------
+
+/**
+ * Availability verdicts from the listing-time STAT sample, keyed by NZB URL.
+ * `dead` is trusted longest, `ok` moderately, and `unknown` only briefly so a
+ * transient provider outage is retried without hammering it on every listing.
+ */
+export interface PrecheckRecord {
+  verdict: 'ok' | 'dead' | 'unknown';
+  checked: number;
+  present: number;
+  absent: number;
+  at: number;
+  expires: number;
+}
+
+const precheckDir = path.join(stateDir, 'precheck');
+const PRECHECK_TTL = {
+  ok: 6 * 60 * 60_000,
+  dead: 12 * 60 * 60_000,
+  unknown: 10 * 60_000,
+} as const;
+const precheckMemory = new Map<string, PrecheckRecord>();
+let precheckLoaded = false;
+
+function ensurePrecheckLoaded(): void {
+  if (precheckLoaded) return;
+  precheckLoaded = true;
+  try {
+    for (const name of fs.readdirSync(precheckDir)) {
+      if (!name.endsWith('.json')) continue;
+      try {
+        const rec = JSON.parse(
+          fs.readFileSync(path.join(precheckDir, name), 'utf8')
+        ) as PrecheckRecord;
+        if (rec && rec.expires > Date.now()) {
+          precheckMemory.set(name.slice(0, -5), rec);
+        }
+      } catch {
+        // ignore a corrupt row
+      }
+    }
+  } catch {
+    // no verdicts yet
+  }
+}
+
+export function getPrecheck(nzbUrl: string): PrecheckRecord | undefined {
+  if (!nzbUrl) return undefined;
+  ensurePrecheckLoaded();
+  const key = hashKey(nzbUrl);
+  const rec = precheckMemory.get(key);
+  if (!rec) return undefined;
+  if (rec.expires <= Date.now()) {
+    precheckMemory.delete(key);
+    return undefined;
+  }
+  return rec;
+}
+
+export function setPrecheck(
+  nzbUrl: string,
+  result: { verdict: PrecheckRecord['verdict']; checked: number; present: number; absent: number }
+): PrecheckRecord {
+  const key = hashKey(nzbUrl);
+  const at = Date.now();
+  const rec: PrecheckRecord = { ...result, at, expires: at + PRECHECK_TTL[result.verdict] };
+  precheckMemory.set(key, rec);
+  void writeJson(path.join(precheckDir, `${key}.json`), rec);
+  return rec;
+}
+
+/** Drop every cached verdict (used by the Setup "clear blocklist" action). */
+export function clearPrechecks(): number {
+  ensurePrecheckLoaded();
+  const n = precheckMemory.size;
+  precheckMemory.clear();
+  try {
+    for (const name of fs.readdirSync(precheckDir)) {
+      if (name.endsWith('.json')) fs.rmSync(path.join(precheckDir, name), { force: true });
+    }
+  } catch {
+    // nothing to clear
+  }
+  return n;
+}

@@ -50,7 +50,8 @@ export async function testIndexer(ix: Idx): Promise<string> {
 /** Stremio stream lookup: id is "tt123" (movie) or "tt123:season:episode" (series). */
 export async function findStreams(indexers: Idx[], type: string, id: string): Promise<Hit[]> {
   const [imdb, s, e] = id.split(':');
-  const m = await fetch(`https://v3-cinemeta.strem.io/meta/${type}/${imdb}.json`, { signal: AbortSignal.timeout(10_000) }).then((r) => r.json()) as any;
+  const cinemeta = (process.env.CINEMETA_URL ?? 'https://v3-cinemeta.strem.io').replace(/\/+$/, '');
+  const m = await fetch(`${cinemeta}/meta/${type}/${imdb}.json`, { signal: AbortSignal.timeout(10_000) }).then((r) => r.json()) as any;
   const name: string | undefined = m?.meta?.name;
   if (!name) return [];
   if (type === 'series') {
