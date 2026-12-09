@@ -53,6 +53,9 @@ jobs:
       - name: End-to-end streamer test
         run: node test/e2e.mjs
 
+      - name: NNTP stall timer test
+        run: node test/nntp-stall.mjs
+
       - name: Daily rollup accuracy test
         run: node test/stats-store.mjs
 

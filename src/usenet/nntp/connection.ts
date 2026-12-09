@@ -101,8 +101,12 @@ export class NntpConnection {
   private readBuf: Buffer;
   /** FIFO queue of in-flight requests; head is the one currently being read. */
   private queue: PipelineRequest[] = [];
-  /** Rolling "no progress" timer, (re)armed while the queue is non-empty. */
+  /** Rolling "no progress" timer, armed while the queue is non-empty. */
   private stallTimer: NodeJS.Timeout | null = null;
+  /** Epoch ms the pending {@link stallTimer} fires; 0 while unarmed. */
+  private stallFireAt = 0;
+  /** Epoch ms of the last inbound bytes / head advance (rolling window start). */
+  private lastProgressAt = Date.now();
   private destroyed = false;
   private fatalError: Error | null = null;
   /** Set when a protocol desync is detected: the connection must not be reused. */
@@ -590,7 +594,7 @@ export class NntpConnection {
         signal.addEventListener('abort', req.onAbort, { once: true });
       }
       this.queue.push(req);
-      this.armStallTimer();
+      this.ensureStallTimer();
       // Response bytes only exist during a read callback; the next onRead picks
       // this request up.
     });
@@ -601,60 +605,90 @@ export class NntpConnection {
   }
 
   /**
-   * (Re)arm the head request's progress timer. It enforces two independent
-   * budgets, whichever bites first:
-   *  - the rolling stall budget (`stallTimeoutMs`), re-armed on every inbound
-   *    byte and whenever the head advances, so it fires after a full window of
+   * Ensure the head request has a progress timer armed. Unlike a per-read
+   * re-arm, inbound bytes only advance {@link lastProgressAt}: when the timer
+   * fires it re-checks the window and re-arms for the remainder if the peer is
+   * still healthy. That keeps the same two budgets, whichever bites first:
+   *  - the rolling stall budget (`stallTimeoutMs`), measured from the last
+   *    inbound byte or head advance, so it fires after a full window of
    *    SILENCE, to catch a connection that went dead mid-transfer; and
    *  - the absolute per-request deadline (`deadlineAt`), a wall-clock cap that
    *    inbound bytes do not push out, so a transfer that keeps trickling bytes
    *    (never silent, never finished) is still abandoned once its total budget
    *    elapses. `Infinity` when the caller set no total budget (stall only).
-   * The single timer is armed to `min(remaining stall, remaining deadline)`;
-   * destroying the connection makes the failover layer resubmit the work.
+   * A pending timer that already fires no later than the current head needs is
+   * left alone (firing early is harmless: the handler re-arms), so a steady
+   * transfer costs one timer wakeup per stall window instead of per read.
+   * Destroying the connection makes the failover layer resubmit the work.
    */
-  private armStallTimer(): void {
-    if (this.stallTimer) clearTimeout(this.stallTimer);
+  private ensureStallTimer(): void {
     const head = this.queue[0];
     if (!head) {
-      this.stallTimer = null;
+      this.clearStallTimer();
       return;
     }
-    const stallMs = head.stallTimeoutMs;
-    const untilDeadline = head.deadlineAt - Date.now(); // Infinity when unbounded
-    const timeoutMs = Math.max(0, Math.min(stallMs, untilDeadline));
-    this.stallTimer = setTimeout(() => {
-      this.stallTimer = null;
-      // Distinguish the two causes for the log/error: the absolute deadline
-      // (transfer too slow overall) vs a full stall window of silence.
-      const deadlineHit =
-        head.deadlineAt !== Infinity && Date.now() >= head.deadlineAt;
-      logger.warn(
-        {
-          provider: this.label,
-          connId: this.id,
-          inFlight: this.queue.length,
-          ...(deadlineHit
-            ? { totalTimeoutMs: head.totalTimeoutMs }
-            : { stallTimeoutMs: stallMs }),
-        },
-        deadlineHit
-          ? 'nntp segment exceeded its total time budget; destroying'
-          : 'nntp connection stalled; destroying'
-      );
-      this.fatalError = new NntpError(
-        'timeout',
-        deadlineHit
-          ? `segment exceeded total budget of ${head.totalTimeoutMs}ms`
-          : `no response progress for ${stallMs}ms`,
-        { provider: this.label }
-      );
-      this.destroy();
-    }, timeoutMs);
+    const windowStart = Math.max(this.lastProgressAt, head.writtenAt);
+    const desired = Math.min(head.deadlineAt, windowStart + head.stallTimeoutMs);
+    if (!Number.isFinite(desired)) {
+      this.clearStallTimer();
+      return;
+    }
+    // A pending timer firing at or before `desired` is sufficient: its handler
+    // re-arms if the window has not actually expired.
+    if (this.stallTimer && this.stallFireAt <= desired) return;
+    if (this.stallTimer) clearTimeout(this.stallTimer);
+    this.stallFireAt = desired;
+    this.stallTimer = setTimeout(
+      () => this.onStallTimer(),
+      Math.max(0, desired - Date.now())
+    );
     this.stallTimer.unref?.();
   }
 
+  /**
+   * Progress timer fired: destroy the connection if the head blew its absolute
+   * deadline or has been silent for a full stall window; otherwise the peer is
+   * making progress and the timer re-arms for the rest of the window.
+   */
+  private onStallTimer(): void {
+    this.stallTimer = null;
+    this.stallFireAt = 0;
+    const head = this.queue[0];
+    if (!head) return;
+    const now = Date.now();
+    // Distinguish the two causes for the log/error: the absolute deadline
+    // (transfer too slow overall) vs a full stall window of silence.
+    const deadlineHit = head.deadlineAt !== Infinity && now >= head.deadlineAt;
+    const windowStart = Math.max(this.lastProgressAt, head.writtenAt);
+    if (!deadlineHit && now - windowStart < head.stallTimeoutMs) {
+      this.ensureStallTimer();
+      return;
+    }
+    logger.warn(
+      {
+        provider: this.label,
+        connId: this.id,
+        inFlight: this.queue.length,
+        ...(deadlineHit
+          ? { totalTimeoutMs: head.totalTimeoutMs }
+          : { stallTimeoutMs: head.stallTimeoutMs }),
+      },
+      deadlineHit
+        ? 'nntp segment exceeded its total time budget; destroying'
+        : 'nntp connection stalled; destroying'
+    );
+    this.fatalError = new NntpError(
+      'timeout',
+      deadlineHit
+        ? `segment exceeded total budget of ${head.totalTimeoutMs}ms`
+        : `no response progress for ${head.stallTimeoutMs}ms`,
+      { provider: this.label }
+    );
+    this.destroy();
+  }
+
   private clearStallTimer(): void {
+    this.stallFireAt = 0;
     if (this.stallTimer) {
       clearTimeout(this.stallTimer);
       this.stallTimer = null;
@@ -673,8 +707,9 @@ export class NntpConnection {
   private onRead(nread: number, buf: Buffer): void {
     const parser = this.parser;
     if (!parser || this.destroyed || this.processing) return;
-    // Any byte from the peer is progress; push the rolling stall deadline out.
-    this.armStallTimer();
+    // Any byte from the peer is progress; the stall timer's handler measures
+    // silence from this stamp instead of being re-armed per read.
+    this.lastProgressAt = Date.now();
     this.processing = true;
     try {
       let off = 0;
@@ -763,14 +798,15 @@ export class NntpConnection {
     this.destroy();
   }
 
-  /** Shift the completed head, re-arm the stall timer, then deliver its result. */
+  /** Shift the completed head, note progress, then deliver its result. */
   private finishHead(deliver: () => void): void {
     const head = this.queue.shift();
     if (!head) return;
     if (head.signal && head.onAbort) {
       head.signal.removeEventListener('abort', head.onAbort);
     }
-    this.armStallTimer();
+    this.lastProgressAt = Date.now();
+    this.ensureStallTimer();
     deliver();
   }
 
