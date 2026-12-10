@@ -17,6 +17,14 @@ RUN npm install --no-audit --no-fund
 COPY ui ./
 RUN npm run build
 
+# Build the vendored Nuvio usenet engine (GPL-3.0 sidecar, see
+# third_party/nuvio-usenet-engine/NOTICE.md). Needs Go 1.27 + CGO for the
+# vendored RapidYenc SIMD decoder; golang:*-bookworm ships gcc.
+FROM golang:1.27-bookworm AS enginebuild
+WORKDIR /engine
+COPY third_party/nuvio-usenet-engine ./
+RUN CGO_ENABLED=1 go build -trimpath -o /nuvio-usenet ./cmd/nuvio-usenet
+
 FROM node:22-bookworm-slim
 WORKDIR /app
 ENV NODE_ENV=production DATA_DIR=/data PORT=8787
@@ -24,6 +32,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends 7zip && rm -rf 
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY --from=uibuild /ui/dist ./ui-dist
+COPY --from=enginebuild /nuvio-usenet /usr/local/bin/nuvio-usenet
 COPY public ./public
 COPY package.json ./
 RUN mkdir -p /data && chown node:node /data

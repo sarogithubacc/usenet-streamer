@@ -45,6 +45,7 @@ import {
   getPrecheck, setPrecheck, clearPrechecks,
 } from './release-store.js';
 import { precheckNzb } from './usenet/precheck.js';
+import { NuvioEngineClient, providerToEngineUrl } from './nuvio-engine.js';
 import type { SeekableStream } from './usenet/pool/file-stream.js';
 import type { Nzb, NzbFile } from './usenet/nzb/model.js';
 
@@ -98,7 +99,7 @@ function resetPool() {
     pool.close();
   }
   pool = undefined;
-  sessions.clear();
+  for (const h of [...sessions.keys()]) dropSession(h);
 }
 
 // ---- listing-time release pre-check ---------------------------------------
@@ -243,7 +244,8 @@ const MIME: Record<string, string> = {
 interface Session {
   nzb: Nzb;
   file: NzbFile;
-  stream: SeekableStream;
+  /** Absent for Nuvio-engine sessions, which are proxied in serveNuvio. */
+  stream?: SeekableStream;
   filename: string;
   size: number;
   last: number;
@@ -253,8 +255,34 @@ interface Session {
   matroska: boolean;
   /** Archive sessions only: rebuilt from the persisted inspect layout. */
   cachedLayout?: boolean;
+  /** Set when the Nuvio engine sidecar owns playback for this session. */
+  engine?: { id: string; path: string };
 }
 const sessions = new Map<string, Session>();
+
+/**
+ * Nuvio engine sidecar (opt-in, off by default): when USE_NUVIO_ENGINE=1,
+ * /play opens sessions on the vendored Go engine and falls back to the
+ * built-in TS engine on any engine failure. See nuvio-engine.ts / go/README.md.
+ */
+const useNuvioEngine = env.USE_NUVIO_ENGINE === '1';
+const nuvioEngine = useNuvioEngine
+  ? new NuvioEngineClient(
+      env.NUVIO_ENGINE_BIN ?? '/usr/local/bin/nuvio-usenet',
+      Math.min(512, Math.max(64, Math.floor(num(env.NUVIO_ENGINE_MEMORY_MIB, 256)))),
+      path.join(dataDir, 'nzb-cache')
+    )
+  : null;
+const pendingNuvioOpens = new Map<string, Promise<Session | null>>();
+
+/** Remove a session and close its engine session (if any). */
+function dropSession(hash: string): boolean {
+  const s = sessions.get(hash);
+  if (!s) return false;
+  sessions.delete(hash);
+  if (s.engine && nuvioEngine) void nuvioEngine.closeSession(s.engine.id);
+  return true;
+}
 /** Live reader registry backing the idle reaper (stream ids → Readable). */
 const liveReaders = new Map<number, Readable>();
 
@@ -384,6 +412,74 @@ function isMatroska(name: string): boolean {
   return /\.(mkv|mka|webm)$/i.test(name);
 }
 
+/**
+ * Try to open this release on the Nuvio engine sidecar. Returns the session
+ * on success, null on any failure (caller falls through to the built-in TS
+ * engine, so enabling the sidecar never regresses a playable release).
+ * Providers map to engine server URLs in config order (priority = index,
+ * path = connection allowance); credentials stay inside the URL and are
+ * never logged. Self-signed-TLS providers (tlsSkipVerify) may fail cert
+ * verification in the engine and simply fall back per release.
+ */
+async function tryOpenNuvio(nzbUrl: string, nzb: Nzb, started: number): Promise<Session | null> {
+  if (!nuvioEngine) return null;
+  const providers = cfg.providers.filter((p) => (p as ProviderConfig).enabled !== false);
+  if (!providers.length) return null;
+  try {
+    const servers = providers.map((p, i) =>
+      providerToEngineUrl({
+        host: p.host,
+        port: p.port,
+        tls: p.tls,
+        username: p.username,
+        password: p.password,
+        maxConnections: p.maxConnections,
+        priority: i,
+      })
+    );
+    const opened = await nuvioEngine.openSession({
+      nzbUrl,
+      servers,
+      config: {
+        profile: 'throughput',
+        maxConnections: providers.reduce((n, p) => n + Math.max(1, p.maxConnections || 1), 0),
+        fastNZBFetch: true,
+        cacheNZB: true,
+        allowPrivateNetwork: env.NUVIO_ALLOW_PRIVATE === '1',
+        holeFilling: true,
+        maxMissingArticles: 50,
+        maxConsecutiveMissing: 4,
+      },
+    });
+    const s: Session = {
+      nzb,
+      file: nzb.files[0]!,
+      filename: opened.filename,
+      size: opened.size,
+      last: Date.now(),
+      nzbUrl,
+      holeBytes: new HoleByteMap(),
+      voidPlan: new MatroskaVoidPlan(),
+      matroska: isMatroska(opened.filename),
+      engine: { id: opened.id, path: opened.path },
+    };
+    sessions.set(nzb.hash, s);
+    rememberSession(s);
+    logger.info({ hash: nzb.hash, file: s.filename, size: s.size }, 'nuvio engine session opened');
+    recordActivity(
+      'play',
+      `Stream started in ${elapsedSec(started)} · "${s.filename}" · ${fmtSize(s.size)} · nuvio engine`
+    );
+    return s;
+  } catch (err) {
+    logger.warn(
+      { hash: nzb.hash, err: (err as Error)?.message },
+      'nuvio engine open failed; falling back to built-in engine'
+    );
+    return null;
+  }
+}
+
 /** Archive hole policy: window-byte space, with AIOStreams-style caps. */
 function archiveHolePolicy(
   holeBytes: HoleByteMap,
@@ -425,6 +521,22 @@ async function addNzb(nzbUrl: string): Promise<Session> {
   }
   const pending = pendingExtractions.get(nzb.hash);
   if (pending) return pending;
+
+  // Nuvio sidecar first (when enabled): concurrent duplicate plays share one
+  // open; any failure falls through to the built-in engine below.
+  if (nuvioEngine) {
+    let ep = pendingNuvioOpens.get(nzb.hash);
+    if (!ep) {
+      ep = tryOpenNuvio(nzbUrl, nzb, started);
+      pendingNuvioOpens.set(nzb.hash, ep);
+    }
+    try {
+      const s = await ep;
+      if (s) return s;
+    } finally {
+      if (pendingNuvioOpens.get(nzb.hash) === ep) pendingNuvioOpens.delete(nzb.hash);
+    }
+  }
 
   const holeBytes = new HoleByteMap();
   const voidPlan = new MatroskaVoidPlan();
@@ -597,7 +709,60 @@ async function addNzb(nzbUrl: string): Promise<Session> {
   return s;
 }
 
+/**
+ * Serve a Nuvio-engine session by proxying the Range request to the engine's
+ * loopback capability URL. A 404 from the engine (e.g. it restarted and lost
+ * the session) drops the shell session so the next /play reopens cleanly.
+ */
+function serveNuvio(req: http.IncomingMessage, res: http.ServerResponse, s: Session) {
+  s.last = Date.now();
+  if (!nuvioEngine || !nuvioEngine.port || !s.engine) {
+    res.writeHead(502, { 'Content-Type': 'text/plain' }).end('engine unavailable');
+    return;
+  }
+  const headers: Record<string, string> = {};
+  if (typeof req.headers.range === 'string') headers.range = req.headers.range;
+  if (typeof req.headers['if-range'] === 'string') headers['if-range'] = req.headers['if-range'];
+  const up = http.request(
+    {
+      host: '127.0.0.1',
+      port: nuvioEngine.port,
+      method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+      path: encodeURI(s.engine.path),
+      headers,
+    },
+    (upRes) => {
+      if (upRes.statusCode === 404) dropSession(s.nzb.hash);
+      const out: Record<string, string | string[] | number | undefined> = {};
+      for (const k of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'last-modified', 'etag']) {
+        const v = upRes.headers[k];
+        if (v !== undefined) out[k] = v;
+      }
+      if (!out['content-type']) {
+        const ext = s.filename.split('.').pop()!.toLowerCase();
+        out['content-type'] = MIME[ext] ?? 'application/octet-stream';
+      }
+      res.writeHead(upRes.statusCode ?? 502, out);
+      if (req.method === 'HEAD') {
+        upRes.resume();
+        res.end();
+        return;
+      }
+      upRes.on('error', () => res.destroy());
+      upRes.pipe(res);
+    }
+  );
+  up.on('error', (err) => {
+    logger.warn({ hash: s.nzb.hash, err: (err as Error)?.message }, 'nuvio stream proxy error');
+    if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain' }).end('engine upstream error');
+    else res.destroy();
+  });
+  res.on('close', () => up.destroy());
+  up.end();
+}
+
 function serve(req: http.IncomingMessage, res: http.ServerResponse, s: Session) {
+  if (s.engine) return serveNuvio(req, res, s);
   const size = s.size;
   const ext = s.filename.split('.').pop()!.toLowerCase();
   let start = 0, end = size; // half-open
@@ -623,7 +788,7 @@ function serve(req: http.IncomingMessage, res: http.ServerResponse, s: Session) 
 
   const ac = new AbortController();
   res.on('close', () => ac.abort());
-  const tracked = trackSeekableStream(s.stream, getPool().stats, s.nzb.hash, liveReaders);
+  const tracked = trackSeekableStream(s.stream!, getPool().stats, s.nzb.hash, liveReaders);
   let rs = tracked.createReadStream({ start, end }, ac.signal);
   if (s.matroska) {
     rs = wrapMatroskaHoleFill(rs, {
@@ -1048,7 +1213,7 @@ const server = http.createServer(async (req, res) => {
       let closed = 0;
       for (const [h] of sessions) {
         if (!hash || h === hash) {
-          sessions.delete(h);
+          dropSession(h);
           closed++;
         }
       }
@@ -1100,7 +1265,7 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-setInterval(() => { for (const [k, s] of sessions) if (Date.now() - s.last > 60 * 60_000) sessions.delete(k); }, 5 * 60_000).unref();
+setInterval(() => { for (const [k, s] of sessions) if (Date.now() - s.last > 60 * 60_000) dropSession(k); }, 5 * 60_000).unref();
 setInterval(() => maybeSnapshot(true), 30_000).unref();
 
 let stopping = false;
@@ -1111,6 +1276,7 @@ for (const sig of ['SIGINT', 'SIGTERM'] as const) {
     logger.info({ sig }, 'shutting down');
     snapshotStats();
     statsStore.close();
+    nuvioEngine?.stop();
     pool?.close();
     void cache.close().catch(() => {});
     server.close(() => process.exit(0));

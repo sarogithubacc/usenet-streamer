@@ -70,31 +70,32 @@ Verified here:
     golang:1.27-bookworm bash /src/scripts/nuvio-smoke.sh
   ```
 
-## Recommended integration path (next steps, not yet implemented)
+## Integration status
 
-1. **Vendor the engine pinned** under `third_party/nuvio-usenet-engine/`
-   (subtree copy at the pinned commit, license files intact). Add a
-   Dockerfile stage (`golang:1.27-bookworm`, compiler toolchain) that builds
-   `nuvio-usenet` into the runtime image alongside Node.
-2. **Shell adapter first (TypeScript):** the Node server spawns the engine
-   as a child in the same container (bootstrap token generated per boot,
-   `nzbCacheDir=/data/nzb-cache`, readiness-port handshake, respawn on
-   crash). `/play` opens an engine session — provider configs become
-   `servers[]` URLs (`priority` = config order, path = `maxConnections`),
-   candidate failover/blocklisting stays in the shell — and stores
-   `hash → {engineId, enginePath}` in the existing session map. The
-   `/stream/<hash>/…` route reverse-proxies Range requests to the engine
-   capability path, preserving the public Stremio URL shape. Session close
-   issues `DELETE` (provider stats can feed our counters by server index).
-3. **Gate it:** feature flag (e.g. `USE_NUVIO_ENGINE=1`) with the current TS
-   engine as fallback; A/B with `/tmp/opencode/usenet-bench.py` titles
-   (click→byte, seek, stalls, CPU/GiB) before making it default. Keep the
-   listing pre-check (STAT) shell-side during transition.
-4. **Optional later:** rewrite the shell (dashboard/addon/stats) in Go
-   around the same engine child, dropping Node entirely.
+Implemented on this branch behind `USE_NUVIO_ENGINE=1` (off by default):
 
-Open questions for step 2: NZB fetch for signed indexer URLs (engine
-preserves addon URLs/headers and can gzip — verify against our indexers),
-selection mapping for series (`season`/`episode` vs our current file pick),
-`memoryMiB` sizing on this 3.8 GiB host, and whether shell-side proxying
-costs enough to justify doing step 4 sooner.
+1. Engine vendored pinned at `third_party/nuvio-usenet-engine/` (see
+   `third_party/README.md` for provenance/licenses); Dockerfile
+   `enginebuild` stage (Go 1.27 + CGO) builds `/usr/local/bin/nuvio-usenet`
+   into the runtime image.
+2. Shell adapter (`src/nuvio-engine.ts`): Node spawns the engine child with
+   a per-boot token on stdin (`nzbCacheDir=<data>/nzb-cache`), tracks the
+   readiness port, and respawns after crashes. `/play` opens engine sessions
+   first (providers -> server URLs with priority/allowance; config:
+   throughput profile, fast NZB fetch, NZB cache, hole filling 50/4) and
+   stores `hash -> {engineId, enginePath}`; `/stream/<hash>/...`
+   reverse-proxies Range requests to the engine capability path. Any engine
+   failure logs once and falls back to the built-in TS engine for that
+   release; session close/expiry issues engine `DELETE`.
+3. Verified in the built image: `test/nuvio-engine.mjs` (byte-exact full +
+   range through the proxy, session close) plus the existing suites
+   (`e2e`, `nntp-stall`, `stats-store`, `no-provider`) all pass with the
+   flag off. CI builds the image and runs the nuvio smoke inside it.
+
+Remaining: deploy behind the flag and A/B with `usenet-bench.py` titles
+(click-to-byte, seek, stalls, CPU/GiB) before making it default; then
+optionally rewrite the shell (dashboard/addon/stats) in Go around the same
+engine child. Open questions: NZB fetch for signed indexer URLs (engine
+preserves addon URLs/headers and can gzip - verify against real indexers),
+selection mapping for series, `memoryMiB` sizing on this 3.8 GiB host, and
+proxy overhead vs a Go shell.

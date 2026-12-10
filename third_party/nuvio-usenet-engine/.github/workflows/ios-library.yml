@@ -1,0 +1,105 @@
+name: iOS library
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the library for this commit's source if no release has it yet
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Release for this source
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      publish: ${{ steps.tag.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Name the release after the source digest
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANTED: ${{ github.event_name == 'push' || inputs.publish == true }}
+        run: |
+          digest="$(python3 -c 'import sys; sys.path.insert(0, "scripts"); from check_prebuilts import source_digest; print(source_digest()[:16])')"
+          tag="usenet-ios-$digest"
+          publish=false
+          # Releases are never replaced: a source that already has one is not built again.
+          if [[ "$WANTED" == true ]] && ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            publish=true
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "$tag, publish: $publish"
+
+  xcframework:
+    needs: release
+    # On main, only a source without a release is built.
+    if: github.event_name != 'push' || needs.release.outputs.publish == 'true'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          go version
+          cmake --version | head -n 1
+      - name: Build the XCFramework
+        run: bash scripts/build_ios.sh
+      - name: Run the library in an iOS simulator
+        run: |
+          set -euo pipefail
+          sim=build/ios/NuvioUsenet.xcframework/ios-arm64_x86_64-simulator
+          xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.1-simulator -I "$sim/Headers" \
+            tests/ios/smoke.c "$sim/libnuvio_usenet.a" \
+            -framework Security -framework CoreFoundation -lresolv -lc++ -o build/ios/smoke
+          udid="$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          print(next(d["udid"] for runtime, ds in devices.items() if "iOS" in runtime for d in ds if d["name"].startswith("iPhone")))
+          ')"
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b
+          xcrun simctl spawn "$udid" "$PWD/build/ios/smoke" "$(mktemp -d)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NuvioUsenet.xcframework
+          path: |
+            build/ios/NuvioUsenet.xcframework.zip
+            build/ios/NuvioUsenet.xcframework.zip.sha256
+
+  publish:
+    needs: [release, xcframework]
+    if: needs.release.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: NuvioUsenet.xcframework
+          path: out
+      - name: Publish the tested library
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          cd out
+          sha256sum -c NuvioUsenet.xcframework.zip.sha256
+          checksum="$(cut -d ' ' -f 1 NuvioUsenet.xcframework.zip.sha256)"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "Usenet iOS library ${TAG#usenet-ios-}" \
+            --notes "NuvioUsenet.xcframework for iOS 16.1+ devices and simulators, built and run in a simulator from $GITHUB_SHA. SHA-256 of the zip: $checksum." \
+            NuvioUsenet.xcframework.zip NuvioUsenet.xcframework.zip.sha256

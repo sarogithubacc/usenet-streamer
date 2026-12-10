@@ -6,3 +6,4 @@ cache
 .github
 test
 *.md
+!third_party/**

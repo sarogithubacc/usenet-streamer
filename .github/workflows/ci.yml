@@ -71,3 +71,6 @@ jobs:
 
       - name: Build production image
         run: docker build -t usenet-streamer:ci .
+
+      - name: Nuvio engine smoke test (inside image)
+        run: docker run --rm -v ${{ github.workspace }}/test:/app/test:ro -w /app --entrypoint node usenet-streamer:ci test/nuvio-engine.mjs
