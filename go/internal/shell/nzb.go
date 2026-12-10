@@ -254,14 +254,16 @@ func (f *NZBFetcher) fetchWithRetries(ctx context.Context, url string) ([]byte, 
 		}
 		req.Header.Set("User-Agent", "usenet-streamer/0.1")
 		req.Header.Set("Accept", "application/x-nzb, application/xml, text/xml, */*")
-		reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		// 60s per attempt: some indexer download endpoints throttle Go TLS
+		// clients to a slow drip (observed 13-20s for a ~1MB NZB).
+		reqCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		resp, err := f.client.Do(req.WithContext(reqCtx))
-		cancel()
 		if err == nil {
 			body, rerr := io.ReadAll(resp.Body)
 			status := resp.StatusCode
 			ra := retryAfterDur(resp)
 			resp.Body.Close()
+			cancel()
 			if rerr == nil && status == http.StatusOK {
 				f.remember(url, body)
 				f.mu.Lock()
@@ -270,6 +272,20 @@ func (f *NZBFetcher) fetchWithRetries(ctx context.Context, url string) ([]byte, 
 				_ = os.MkdirAll(filepath.Dir(f.diskPath(url)), 0o755)
 				_ = os.WriteFile(f.diskPath(url), body, 0o644)
 				return body, nil
+			}
+			if rerr != nil {
+				// Mid-body failure (timeout/reset while streaming): retryable
+				// like a network error, not an HTTP status failure.
+				lastErr = rerr
+				if attempt < 3 {
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-time.After(time.Second << attempt):
+					}
+					continue
+				}
+				break
 			}
 			lastStatus = status
 			// Long indexer lockouts (429 with a far-future Retry-After) are
@@ -296,6 +312,8 @@ func (f *NZBFetcher) fetchWithRetries(ctx context.Context, url string) ([]byte, 
 				continue
 			}
 			break
+		} else {
+			cancel()
 		}
 		lastErr = err
 		if attempt < 3 {
