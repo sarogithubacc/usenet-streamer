@@ -274,12 +274,15 @@ const nuvioEngine = useNuvioEngine
     )
   : null;
 const pendingNuvioOpens = new Map<string, Promise<Session | null>>();
+/** NZB source URL by parsed hash, for the loopback route the engine fetches. */
+const nzbUrlByHash = new Map<string, string>();
 
 /** Remove a session and close its engine session (if any). */
 function dropSession(hash: string): boolean {
   const s = sessions.get(hash);
   if (!s) return false;
   sessions.delete(hash);
+  nzbUrlByHash.delete(hash);
   if (s.engine && nuvioEngine) void nuvioEngine.closeSession(s.engine.id);
   return true;
 }
@@ -425,6 +428,7 @@ async function tryOpenNuvio(nzbUrl: string, nzb: Nzb, started: number): Promise<
   if (!nuvioEngine) return null;
   const providers = cfg.providers.filter((p) => (p as ProviderConfig).enabled !== false);
   if (!providers.length) return null;
+  nzbUrlByHash.set(nzb.hash, nzbUrl);
   try {
     const servers = providers.map((p, i) =>
       providerToEngineUrl({
@@ -438,14 +442,19 @@ async function tryOpenNuvio(nzbUrl: string, nzb: Nzb, started: number): Promise<
       })
     );
     const opened = await nuvioEngine.openSession({
-      nzbUrl,
+      // The engine fetches the NZB from this shell's loopback cache route
+      // (/internal/nzb/<hash>.nzb) instead of the indexer: the shell already
+      // downloaded it above, and indexers rate-limit live re-fetches hard
+      // (the engine has no retry). allowPrivateNetwork permits the loopback
+      // fetch (the engine still blocks link-local/metadata addresses).
+      nzbUrl: `http://127.0.0.1:${Number(env.PORT ?? 8787)}/internal/nzb/${nzb.hash}.nzb?token=${nuvioEngine.controlToken}`,
       servers,
       config: {
         profile: 'throughput',
         maxConnections: providers.reduce((n, p) => n + Math.max(1, p.maxConnections || 1), 0),
         fastNZBFetch: true,
         cacheNZB: true,
-        allowPrivateNetwork: env.NUVIO_ALLOW_PRIVATE === '1',
+        allowPrivateNetwork: true,
         holeFilling: true,
         maxMissingArticles: 50,
         maxConsecutiveMissing: 4,
@@ -985,6 +994,26 @@ const server = http.createServer(async (req, res) => {
     if (isIndex && react)
       return void res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
         .end(fs.readFileSync(REACT_INDEX));
+
+    // Internal NZB serving for the Nuvio engine (token-gated; see
+    // tryOpenNuvio). Placed before the access-key gate on purpose: the
+    // engine authenticates with its own control token instead.
+    const internalNzb = /^\/internal\/nzb\/([0-9a-f]+)\.nzb$/.exec(p);
+    if (internalNzb) {
+      const expected = nuvioEngine?.controlToken ?? '';
+      const given = url.searchParams.get('token') ?? '';
+      const tokenOk =
+        expected.length > 0 &&
+        given.length === expected.length &&
+        crypto.timingSafeEqual(Buffer.from(given), Buffer.from(expected));
+      const srcUrl = tokenOk ? nzbUrlByHash.get(internalNzb[1]) : undefined;
+      if (!srcUrl) return void res.writeHead(404).end('not found');
+      const buf = (await cachedNzb(srcUrl, true)) ?? (await fetchNzb(srcUrl).catch(() => undefined));
+      if (!buf) return void res.writeHead(404).end('not found');
+      return void res
+        .writeHead(200, { 'Content-Type': 'application/x-nzb', 'Content-Length': buf.length })
+        .end(req.method === 'HEAD' ? undefined : buf);
+    }
 
     if (!keyed) return void json(res, 401, { error: 'Access key required' });
 

@@ -83,7 +83,9 @@ Implemented on this branch behind `USE_NUVIO_ENGINE=1` (off by default):
    readiness port, and respawns after crashes. `/play` opens engine sessions
    first (providers -> server URLs with priority/allowance; config:
    throughput profile, fast NZB fetch, NZB cache, hole filling 50/4) and
-   stores `hash -> {engineId, enginePath}`; `/stream/<hash>/...`
+   stores `hash -> {engineId, enginePath}`; the engine fetches the NZB from
+   the shell's loopback cache route (`/internal/nzb/<hash>.nzb`, token-gated)
+   rather than re-hitting the indexer. `/stream/<hash>/...`
    reverse-proxies Range requests to the engine capability path. Any engine
    failure logs once and falls back to the built-in TS engine for that
    release; session close/expiry issues engine `DELETE`.

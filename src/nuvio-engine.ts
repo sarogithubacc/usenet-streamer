@@ -76,6 +76,11 @@ export class NuvioEngineClient {
     return this.portNum;
   }
 
+  /** Control token; the shell uses it to gate its loopback NZB route. */
+  get controlToken(): string {
+    return this.token;
+  }
+
   /** Spawn (once) and resolve with the engine port once it reports ready. */
   private ensureStarted(): Promise<number> {
     if (this.ready) return this.ready;

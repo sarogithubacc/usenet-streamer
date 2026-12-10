@@ -72,7 +72,7 @@ Object.assign(process.env, {
   NNTP_HOST: '127.0.0.1', NNTP_PORT: '11931', NNTP_TLS: '0', NNTP_USER: 'u', NNTP_PASS: 'p',
   NNTP_CONNS: '2', PORT: '8791', CACHE_GB: '0', KEY: 'k',
   DATA_DIR: '/tmp/ms-nuvio-data-' + Date.now(),
-  USE_NUVIO_ENGINE: '1', NUVIO_ENGINE_BIN: ENGINE_BIN, NUVIO_ALLOW_PRIVATE: '1',
+  USE_NUVIO_ENGINE: '1', NUVIO_ENGINE_BIN: ENGINE_BIN,
 });
 await import('../dist/server.js');
 await new Promise((r) => setTimeout(r, 500));
