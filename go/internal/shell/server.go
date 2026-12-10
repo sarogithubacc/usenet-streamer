@@ -1053,9 +1053,6 @@ func (a *App) handleFindStreams(w http.ResponseWriter, r *http.Request, streamTy
 		}
 		return filtered[i].Size > filtered[j].Size
 	})
-	if a.cfg.Settings.MaxResults > 0 && len(filtered) > a.cfg.Settings.MaxResults {
-		filtered = filtered[:a.cfg.Settings.MaxResults]
-	}
 	visible := make([]Hit, 0, len(filtered))
 	for _, h := range filtered {
 		if !a.blocked.IsBlocked(h.NZB) {
@@ -1068,13 +1065,20 @@ func (a *App) handleFindStreams(w http.ResponseWriter, r *http.Request, streamTy
 		urls[i] = h.NZB
 	}
 	dead := a.precheckListing(r.Context(), urls)
-	offered := make([]Hit, 0, len(visible))
+	offeredAll := make([]Hit, 0, len(visible))
 	for _, h := range visible {
 		if !dead[h.NZB] {
-			offered = append(offered, h)
+			offeredAll = append(offeredAll, h)
 		}
 	}
-	deadCount := len(visible) - len(offered)
+	deadCount := len(visible) - len(offeredAll)
+	// Slice AFTER blocked/dead filtering: slicing before it (the TS order)
+	// lets a few giant files from one indexer crowd out every other
+	// indexer's playable results when maxResults is small.
+	offered := offeredAll
+	if a.cfg.Settings.MaxResults > 0 && len(offered) > a.cfg.Settings.MaxResults {
+		offered = offered[:a.cfg.Settings.MaxResults]
+	}
 	kind := "Movie"
 	if streamType == "series" {
 		kind = "Series"
