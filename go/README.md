@@ -137,20 +137,25 @@ formats in the same DATA_DIR:
   indexer caps probe with TS messages; 422 + activity on failure),
   dashboard `GET /api/search` (501 without indexers, 502 when all fail),
   and `GET /api/add`
+- Docker packaging: `shellbuild` stage (Go 1.27 + CGO for SQLite) builds
+  `/usr/local/bin/usenet-go` into the runtime image;
+  `/usr/local/bin/docker-entrypoint.sh` runs the Go shell when
+  `USE_GO_SHELL=1`, else the TS shell (instant rollback via env). Deployed
+  behind the flag for A/B; making it the default waits on soak results.
 
 Verified: `go test ./...` (config, hash vector, blocklist, provider URL
 escaping, stats round-trip/persistence, activity scrub/seed, sampler,
 indexer XML/dedupe/caps, Cinemeta flow, precheck verdict rules, verdict
 store, play-token selection, settings save/delete masking + persistence,
-provider/indexer tests, search) and `scripts/shell-smoke.sh` (mock NNTP ->
+provider/indexer tests, search), `scripts/shell-smoke.sh` (mock NNTP ->
 Go shell -> engine, full + Range byte-exact, stats/activity assertions,
 stream route with a dead candidate filtered by the pre-check, config
-masking, indexer test and search).
+masking, indexer test and search), and `test/go-shell.mjs` inside the
+built image (Go shell binary spawned against mock NNTP/NZB: play, full +
+Range byte-exact, stats counters, config masking, session close).
 
-Not yet (TS shell remains production until these land):
-Docker packaging of the Go shell binary. The Go
-shell has no TS-engine fallback: engine open failures abort the play
-request (422 candidates still fail over via the blocklist).
+Caveat: the Go shell has no TS-engine fallback: engine open failures
+abort the play request (422 candidates still fail over via the blocklist).
 
 Remaining: deploy behind the flag and A/B with `usenet-bench.py` titles
 (click-to-byte, seek, stalls, CPU/GiB) before making it default; finish

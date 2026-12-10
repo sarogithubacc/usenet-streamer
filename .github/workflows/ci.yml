@@ -85,3 +85,6 @@ jobs:
 
       - name: Nuvio engine smoke test (inside image)
         run: docker run --rm -v ${{ github.workspace }}/test:/app/test:ro -w /app --entrypoint node usenet-streamer:ci test/nuvio-engine.mjs
+
+      - name: Go shell smoke test (inside image)
+        run: docker run --rm -v ${{ github.workspace }}/test:/app/test:ro -w /app --entrypoint node usenet-streamer:ci test/go-shell.mjs

@@ -25,6 +25,12 @@ WORKDIR /engine
 COPY third_party/nuvio-usenet-engine ./
 RUN CGO_ENABLED=1 go build -trimpath -o /nuvio-usenet ./cmd/nuvio-usenet
 
+# Build the Go shell (cmd/server). CGO is required by the SQLite driver.
+FROM golang:1.27-bookworm AS shellbuild
+WORKDIR /shell
+COPY go ./
+RUN CGO_ENABLED=1 go build -trimpath -o /usenet-go ./cmd/server
+
 FROM node:22-bookworm-slim
 WORKDIR /app
 ENV NODE_ENV=production DATA_DIR=/data PORT=8787
@@ -33,6 +39,8 @@ COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY --from=uibuild /ui/dist ./ui-dist
 COPY --from=enginebuild /nuvio-usenet /usr/local/bin/nuvio-usenet
+COPY --from=shellbuild /usenet-go /usr/local/bin/usenet-go
+COPY --chmod=755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY public ./public
 COPY package.json ./
 RUN mkdir -p /data && chown node:node /data
@@ -41,4 +49,4 @@ VOLUME /data
 EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s \
   CMD node -e "fetch('http://127.0.0.1:'+process.env.PORT+'/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
-CMD ["node", "dist/server.js"]
+CMD ["/usr/local/bin/docker-entrypoint.sh"]
