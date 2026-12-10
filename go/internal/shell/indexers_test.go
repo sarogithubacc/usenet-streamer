@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -74,5 +75,49 @@ func TestResOf(t *testing.T) {
 		if got := ResOf(title); got != want {
 			t.Errorf("ResOf(%q)=%d want %d", title, got, want)
 		}
+	}
+}
+
+// Indexer A answers imdb movie search; indexer B only answers title search
+// (caps supportedParams="q", like Scloud). FindStreams must merge both via
+// the per-indexer fallback instead of dropping B entirely.
+func TestFindStreamsPerIndexerFallback(t *testing.T) {
+	mkServer := func(movieXML, searchXML string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("t") == "movie" {
+				_, _ = w.Write([]byte(movieXML))
+				return
+			}
+			_, _ = w.Write([]byte(searchXML))
+		}))
+	}
+	empty := `<?xml version="1.0"?><rss version="2.0"><channel></channel></rss>`
+	movieXML := `<?xml version="1.0"?><rss version="2.0"><channel><item><title>Film.2024.2160p.IMDB</title><enclosure url="http://i.example/a.nzb" length="111"/></item></channel></rss>`
+	searchXML := `<?xml version="1.0"?><rss version="2.0"><channel><item><title>Film.2024.1080p.TITLE</title><enclosure url="http://i.example/b.nzb" length="222"/></item></channel></rss>`
+	srvA := mkServer(movieXML, empty)
+	defer srvA.Close()
+	srvB := mkServer(empty, searchXML)
+	defer srvB.Close()
+	cine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"meta":{"name":"Film","year":"2024"}}`))
+	}))
+	defer cine.Close()
+	t.Setenv("CINEMETA_URL", cine.URL)
+	hits, err := FindStreams(context.Background(), []Indexer{
+		{ID: "a", Name: "IdxA", URL: srvA.URL, APIKey: "k"},
+		{ID: "b", Name: "IdxB", URL: srvB.URL, APIKey: "k"},
+	}, "movie", "tt01234567")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 2 {
+		t.Fatalf("hits=%d, want movie hit + title-fallback hit: %+v", len(hits), hits)
+	}
+	byIndexer := map[string]string{}
+	for _, h := range hits {
+		byIndexer[h.Indexer] = h.Title
+	}
+	if !strings.Contains(byIndexer["IdxA"], "IMDB") || !strings.Contains(byIndexer["IdxB"], "TITLE") {
+		t.Fatalf("byIndexer=%v", byIndexer)
 	}
 }

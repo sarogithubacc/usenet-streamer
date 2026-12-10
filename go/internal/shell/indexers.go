@@ -146,9 +146,9 @@ func parsePubDate(s string) (time.Time, error) {
 	return time.Time{}, lastErr
 }
 
-// SearchAllDetailed queries every indexer concurrently, reporting per-indexer
-// failures, and de-duplicates by title+size (first wins), like TS.
-func SearchAllDetailed(ctx context.Context, indexers []Indexer, params map[string]string) ([]Hit, []string) {
+// searchPerIndexer runs a query on each indexer concurrently and returns
+// hits aligned by indexer index (nil for failed indexers) plus errors.
+func searchPerIndexer(ctx context.Context, indexers []Indexer, params map[string]string) ([][]Hit, []error) {
 	type result struct {
 		idx  int
 		hits []Hit
@@ -161,28 +161,42 @@ func SearchAllDetailed(ctx context.Context, indexers []Indexer, params map[strin
 			ch <- result{i, hits, err}
 		}(i, ix)
 	}
-	results := make([]result, len(indexers))
+	per := make([][]Hit, len(indexers))
+	errs := make([]error, len(indexers))
 	for range indexers {
 		r := <-ch
-		results[r.idx] = r
+		per[r.idx] = r.hits
+		errs[r.idx] = r.err
 	}
-	errorsOut := []string{}
+	return per, errs
+}
+
+func dedupeHits(groups ...[]Hit) []Hit {
 	seen := map[string]bool{}
-	hits := []Hit{}
-	for _, r := range results {
-		if r.err != nil {
-			errorsOut = append(errorsOut, r.err.Error())
-			continue
-		}
-		for _, h := range r.hits {
+	out := []Hit{}
+	for _, g := range groups {
+		for _, h := range g {
 			k := h.Title + strconv.FormatInt(h.Size, 10)
 			if !seen[k] {
 				seen[k] = true
-				hits = append(hits, h)
+				out = append(out, h)
 			}
 		}
 	}
-	return hits, errorsOut
+	return out
+}
+
+// SearchAllDetailed queries every indexer concurrently, reporting per-indexer
+// failures, and de-duplicates by title+size (first wins), like TS.
+func SearchAllDetailed(ctx context.Context, indexers []Indexer, params map[string]string) ([]Hit, []string) {
+	per, errs := searchPerIndexer(ctx, indexers, params)
+	errorsOut := []string{}
+	for _, err := range errs {
+		if err != nil {
+			errorsOut = append(errorsOut, err.Error())
+		}
+	}
+	return dedupeHits(per...), errorsOut
 }
 
 // SearchAll is SearchAllDetailed without the error list.
@@ -293,13 +307,23 @@ func FindStreams(ctx context.Context, indexers []Indexer, streamType, id string)
 	if streamType == "series" {
 		season, _ := strconv.Atoi(seasonStr)
 		episode, _ := strconv.Atoi(episodeStr)
-		a := SearchAll(ctx, indexers, map[string]string{"t": "tvsearch", "q": name, "season": seasonStr, "ep": episodeStr})
-		if len(a) > 0 {
-			return a, nil
+		per, _ := searchPerIndexer(ctx, indexers, map[string]string{"t": "tvsearch", "q": name, "season": seasonStr, "ep": episodeStr})
+		merged := dedupeHits(per...)
+		// Indexers that cannot tvsearch (or returned nothing) get the title
+		// query instead — per-indexer fallback, not all-or-nothing like TS.
+		var fallback []Indexer
+		for i, hits := range per {
+			if len(hits) == 0 {
+				fallback = append(fallback, indexers[i])
+			}
 		}
-		return SearchAll(ctx, indexers, map[string]string{
-			"t": "search", "q": fmt.Sprintf("%s S%02dE%02d", name, season, episode),
-		}), nil
+		if len(fallback) > 0 {
+			perFb, _ := searchPerIndexer(ctx, fallback, map[string]string{
+				"t": "search", "q": fmt.Sprintf("%s S%02dE%02d", name, season, episode),
+			})
+			merged = dedupeHits(merged, dedupeHits(perFb...))
+		}
+		return merged, nil
 	}
 	year := ""
 	if m.Meta.Year != nil {
@@ -310,12 +334,23 @@ func FindStreams(ctx context.Context, indexers []Indexer, streamType, id string)
 	if len(year) > 4 {
 		year = year[:4]
 	}
-	a := SearchAll(ctx, indexers, map[string]string{"t": "movie", "imdbid": strings.TrimPrefix(imdb, "tt")})
-	if len(a) > 0 {
-		return a, nil
+	per, _ := searchPerIndexer(ctx, indexers, map[string]string{"t": "movie", "imdbid": strings.TrimPrefix(imdb, "tt")})
+	merged := dedupeHits(per...)
+	// Some indexers only support q on movie search (caps: supportedParams="q")
+	// and return zero hits for imdbid queries. Fall back to a title query for
+	// those indexers specifically, instead of only when every indexer missed.
+	var fallback []Indexer
+	for i, hits := range per {
+		if len(hits) == 0 {
+			fallback = append(fallback, indexers[i])
+		}
 	}
-	q := strings.TrimSpace(name + " " + year)
-	return SearchAll(ctx, indexers, map[string]string{"t": "search", "q": q}), nil
+	if len(fallback) > 0 {
+		q := strings.TrimSpace(name + " " + year)
+		perFb, _ := searchPerIndexer(ctx, fallback, map[string]string{"t": "search", "q": q})
+		merged = dedupeHits(merged, dedupeHits(perFb...))
+	}
+	return merged, nil
 }
 
 var (
