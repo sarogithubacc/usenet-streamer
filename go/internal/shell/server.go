@@ -327,8 +327,20 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.handleStats(w, r)
 	case p == "/api/blocked" && r.Method == http.MethodPost:
 		writeJSON(w, 200, map[string]any{"cleared": a.blocked.Clear(), "prechecks": a.verdicts.Clear()})
+	case p == "/api/config":
+		writeJSON(w, 200, publicConfig(a.cfg, originURL(r)+"/"+a.cfg.Key+"/manifest.json"))
+	case p == "/api/save" && r.Method == http.MethodPost:
+		a.handleSave(w, r)
+	case p == "/api/delete" && r.Method == http.MethodPost:
+		a.handleDelete(w, r)
+	case p == "/api/test" && r.Method == http.MethodPost:
+		a.handleTest(w, r)
+	case p == "/api/search":
+		a.handleSearch(w, r)
+	case p == "/api/add":
+		a.handleAdd(w, r)
 	case strings.HasPrefix(p, "/api/"):
-		writeJSON(w, 501, map[string]any{"error": "not implemented in go shell yet (milestone 3)"})
+		writeJSON(w, 501, map[string]any{"error": "not implemented in go shell yet (milestone 5)"})
 	default:
 		w.Header().Set("Content-Type", "text/plain")
 		w.WriteHeader(404)

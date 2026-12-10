@@ -61,7 +61,7 @@ PY
 cat > /work/mockindexer.py <<'PY'
 import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 
 def dead_nzb():
     segs = "".join(f'<segment bytes="200000" number="{i+1}">dead{i+1}@test</segment>' for i in range(8))
@@ -78,6 +78,11 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/dead.nzb":
             body = dead_nzb()
             self.send_response(200); self.send_header("Content-Type", "application/x-nzb")
+            self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            return
+        if parse_qs(u.query).get("t") == ["caps"]:
+            body = b'<?xml version="1.0"?><caps><server/></caps>'
+            self.send_response(200); self.send_header("Content-Type", "application/xml")
             self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
             return
         meta = json.load(open("/work/smoke.json"))
@@ -141,6 +146,18 @@ assert stats["totals"]["bytesServed"] > 0, stats["totals"]
 assert stats["system"]["cpu"]["cores"] >= 1 and "bandwidth" in stats
 act = get("/api/activity?range=24h&key=shellsmokekey")
 assert any("nuvio engine" in e["msg"] for e in act["entries"]), act["entries"][:3]
+# Settings + search APIs (milestone 4)
+with urllib.request.urlopen(base + "/api/config?key=shellsmokekey", timeout=10) as r:
+    cfg_text = r.read().decode()
+assert "MockIdx" in cfg_text and "testkey" not in cfg_text and '"hasKey":true' in cfg_text, cfg_text
+req = urllib.request.Request(base + "/api/test?key=shellsmokekey",
+    data=json.dumps({"kind": "indexer", "id": "mock"}).encode(),
+    headers={"Content-Type": "application/json"}, method="POST")
+with urllib.request.urlopen(req, timeout=10) as r:
+    tres = json.load(r)
+assert tres["ok"] is True and tres["message"] == "Connected", tres
+hits = get("/api/search?q=show&key=shellsmokekey")
+assert any("1080p" in h["title"] for h in hits), hits
 doc = get("/stream/movie/tt1234567.json?key=shellsmokekey")
 streams = doc["streams"]
 assert len(streams) == 1, streams

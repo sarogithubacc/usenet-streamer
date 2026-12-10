@@ -129,18 +129,26 @@ formats in the same DATA_DIR:
   12h / unknown 10m), inline checks for the first `PRECHECK_SYNC`
   uncached candidates under `PRECHECK_BUDGET_MS`, background pump for the
   rest (bounded, de-duplicated)
+- settings APIs: `GET /api/config` (publicCfg with secrets masked),
+  `POST /api/save` (settings/provider/indexer with TS validation,
+  clamping, password/apiKey preservation on update, session reset on
+  provider changes, persisted to the same `config.json`),
+  `POST /api/delete`, `POST /api/test` (provider AUTHINFO flow and
+  indexer caps probe with TS messages; 422 + activity on failure),
+  dashboard `GET /api/search` (501 without indexers, 502 when all fail),
+  and `GET /api/add`
 
 Verified: `go test ./...` (config, hash vector, blocklist, provider URL
 escaping, stats round-trip/persistence, activity scrub/seed, sampler,
 indexer XML/dedupe/caps, Cinemeta flow, precheck verdict rules, verdict
-store, play-token selection) and `scripts/shell-smoke.sh` (mock NNTP ->
+store, play-token selection, settings save/delete masking + persistence,
+provider/indexer tests, search) and `scripts/shell-smoke.sh` (mock NNTP ->
 Go shell -> engine, full + Range byte-exact, stats/activity assertions,
-stream route with a dead candidate filtered by the pre-check).
+stream route with a dead candidate filtered by the pre-check, config
+masking, indexer test and search).
 
 Not yet (TS shell remains production until these land):
-provider/indexer settings CRUD (`/api/config`, `/api/save`, provider
-test), dashboard `/api/search`, and Docker packaging of the Go shell
-binary. The Go
+Docker packaging of the Go shell binary. The Go
 shell has no TS-engine fallback: engine open failures abort the play
 request (422 candidates still fail over via the blocklist).
 
