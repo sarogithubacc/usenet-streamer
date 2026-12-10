@@ -94,10 +94,39 @@ Implemented on this branch behind `USE_NUVIO_ENGINE=1` (off by default):
    (`e2e`, `nntp-stall`, `stats-store`, `no-provider`) all pass with the
    flag off. CI builds the image and runs the nuvio smoke inside it.
 
+## Full Go shell (`cmd/server`, milestone 1)
+
+The end goal is Go for everything: the TS shell is replaced by
+`cmd/server`, which spawns the same Nuvio engine sidecar internally (no
+Node fallback path). Milestone 1 implements, compatibly with the TS state
+formats in the same DATA_DIR:
+
+- config load/save (`config.json`, env provider seed, key persistence)
+- NZB fetch with the TS retry/cache policy + disk cache layout, NZB parse
+  and the TS SHA-1 content hash (sorted de-duplicated message IDs)
+- dead-release blocklist (`cache/state/blocked/<sha256(url)>.json`, 7d TTL)
+- access-key auth (`?key=` or `/<key>/` prefix), addon `manifest.json`
+- `/play` candidate failover (422 -> blocklist + next candidate) and
+  `/stream/<hash>/...` Range proxy to the engine, loopback NZB serving,
+  session close/reaper, static React UI serving, `/healthz`
+- engine client (`internal/engineclient`) mirroring `src/nuvio-engine.ts`
+
+Verified: `go test ./...` (config, hash vector, blocklist, provider URL
+escaping) and `scripts/shell-smoke.sh` (mock NNTP -> Go shell -> engine,
+full + Range byte-exact).
+
+Not yet in milestone 1 (TS shell remains production until these land):
+dashboard APIs + stats-store (SQLite activity/bandwidth/sessions),
+indexer search/merge and the Stremio `/stream/:type/:id.json` route,
+listing pre-check (STAT sample), provider/indexer settings CRUD, series
+selection mapping, and Docker packaging of the Go shell binary. The Go
+shell has no TS-engine fallback: engine open failures abort the play
+request (422 candidates still fail over via the blocklist).
+
 Remaining: deploy behind the flag and A/B with `usenet-bench.py` titles
-(click-to-byte, seek, stalls, CPU/GiB) before making it default; then
-optionally rewrite the shell (dashboard/addon/stats) in Go around the same
-engine child. Open questions: NZB fetch for signed indexer URLs (engine
+(click-to-byte, seek, stalls, CPU/GiB) before making it default; finish
+the Go shell milestones above and cut over when parity is proven. Open
+questions: NZB fetch for signed indexer URLs (engine
 preserves addon URLs/headers and can gzip - verify against real indexers),
 selection mapping for series, `memoryMiB` sizing on this 3.8 GiB host, and
 proxy overhead vs a Go shell.
