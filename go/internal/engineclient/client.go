@@ -76,12 +76,17 @@ type Opened struct {
 	Path     string `json:"path"`
 	Filename string `json:"filename"`
 	Size     int64  `json:"size"`
+
+	// CacheLookup is the engine NZB-cache outcome for this open
+	// ("hit"/"miss"/"disabled"), from the startup trace.
+	CacheLookup string
 }
 
 // OpenConfig mirrors the engine session config the TS shell passes.
 type OpenConfig struct {
 	Profile               string `json:"profile"`
 	MaxConnections        int    `json:"maxConnections"`
+	FastMKVStartup        bool   `json:"fastMkvStartup"`
 	FastNZBFetch          bool   `json:"fastNZBFetch"`
 	CacheNZB              bool   `json:"cacheNZB"`
 	AllowPrivateNetwork   bool   `json:"allowPrivateNetwork"`
@@ -319,14 +324,19 @@ type Selection struct {
 	Episode int `json:"episode,omitempty"`
 }
 
-// OpenSession opens a streaming session for an NZB URL.
-func (c *Client) OpenSession(ctx context.Context, nzbURL string, servers []string, cfg OpenConfig, selection *Selection) (*Opened, error) {
+// OpenSession opens a streaming session for an NZB URL. cacheScope, when
+// non-empty, namespaces the engine NZB cache entry (stable across restarts
+// when paired with a stable URL, unlike the per-boot control token).
+func (c *Client) OpenSession(ctx context.Context, nzbURL string, servers []string, cfg OpenConfig, selection *Selection, cacheScope string) (*Opened, error) {
 	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
 	body := map[string]any{
 		"nzbUrl":  nzbURL,
 		"servers": servers,
 		"config":  cfg,
+	}
+	if cacheScope != "" {
+		body["cacheScope"] = cacheScope
 	}
 	if selection != nil && (selection.Season > 0 || selection.Episode > 0) {
 		body["selection"] = selection
@@ -338,11 +348,43 @@ func (c *Client) OpenSession(ctx context.Context, nzbURL string, servers []strin
 	if status < 200 || status >= 300 {
 		return nil, &OpenError{Status: status, Msg: scrub(strings.TrimSpace(string(text)))}
 	}
-	var opened Opened
-	if err := json.Unmarshal(text, &opened); err != nil || opened.ID == "" || opened.Path == "" || opened.Filename == "" {
+	var raw struct {
+		Opened
+		Startup *struct {
+			NZBCache *struct {
+				Lookup string `json:"lookup"`
+			} `json:"nzbCache"`
+		} `json:"startup"`
+	}
+	if err := json.Unmarshal(text, &raw); err != nil || raw.ID == "" || raw.Path == "" || raw.Filename == "" {
 		return nil, fmt.Errorf("nuvio open failed: incomplete response")
 	}
+	opened := raw.Opened
+	if raw.Startup != nil && raw.Startup.NZBCache != nil {
+		opened.CacheLookup = raw.Startup.NZBCache.Lookup
+	}
 	return &opened, nil
+}
+
+// Diagnostics returns live per-provider reports for a session (cumulative
+// session-to-date), mirroring DELETE's reports but without closing it.
+func (c *Client) Diagnostics(ctx context.Context, id string) ([]ProviderReport, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	status, text, err := c.request(ctx, http.MethodGet, "/sessions/"+url.PathEscape(id)+"/diagnostics", nil)
+	if err != nil {
+		return nil, err
+	}
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("diagnostics HTTP %d", status)
+	}
+	var parsed struct {
+		Providers []ProviderReport `json:"providers"`
+	}
+	if json.Unmarshal(text, &parsed) != nil {
+		return nil, nil
+	}
+	return parsed.Providers, nil
 }
 
 // ProviderReport is one provider's contribution to a closed session, as

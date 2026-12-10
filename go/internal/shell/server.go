@@ -2,12 +2,16 @@ package shell
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/sarogithubacc/usenet-streamer/go/internal/engineclient"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -19,22 +23,22 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/sarogithubacc/usenet-streamer/go/internal/engineclient"
 )
 
 // Session is one shell-side playback session backed by an engine session.
 type Session struct {
-	Hash        string
-	Filename    string
-	Size        int64
-	EngineID    string
-	EnginePath  string
-	NZBURL      string
-	ProviderIDs []string // engine servers[] order at open time
-	StartedAtMs int64
-	Served      atomic.Int64
-	Last        atomic.Int64 // epoch ms
+	Hash         string
+	Filename     string
+	Size         int64
+	EngineID     string
+	EnginePath   string
+	NZBURL       string
+	ProviderIDs  []string // engine servers[] order at open time
+	CachedLayout bool
+	StartedAtMs  int64
+	Served       atomic.Int64
+	Last         atomic.Int64 // epoch ms
+	rateBits     atomic.Int64 // math.Float64bits(bytesPerSec), tick-updated
 }
 
 type openCall struct {
@@ -117,6 +121,25 @@ type App struct {
 	nzbURLs  map[string]string
 	inflight map[string]*openCall
 	provAggs map[string]*providerAgg
+
+	blockCache *BlockCache
+
+	// internalToken authenticates the loopback NZB route. It is derived
+	// stably from the access key so the internal URL (and therefore the
+	// engine NZB-cache key) is identical across restarts.
+	internalToken string
+
+	diagMu    sync.Mutex
+	diagCache map[string]diagEntry
+
+	rateMu       sync.Mutex
+	rateSamples  []rateSample
+	rateCurBPS   int64
+	ratePeakBPS  int64
+	sessRateMu   sync.Mutex
+	sessRateLast map[string]sessRateSample
+	stopCh       chan struct{}
+	stopOnce     sync.Once
 }
 
 var (
@@ -151,7 +174,13 @@ func NewApp(cfg *Config, dataDir, cacheDir string, engine *engineclient.Client) 
 		}
 	}
 	store := OpenStatsStore(filepath.Join(dataDir, "stats.db"))
-	return &App{
+	tokenSum := sha256.Sum256([]byte(cfg.Key + "|usenet-go-internal-nzb"))
+	blockMB := int64(envIntRange("BLOCK_CACHE_MB", 2048, 0, 65536))
+	var bc *BlockCache
+	if blockMB > 0 {
+		bc = NewBlockCache(filepath.Join(cacheDir, "blockcache"), blockMB<<20)
+	}
+	app := &App{
 		cfg: cfg, dataDir: dataDir, cacheDir: cacheDir,
 		fetcher: NewNZBFetcher(cacheDir), blocked: NewBlocklist(cacheDir),
 		engine: engine, httpPort: port, uiDir: resolveUIDir(),
@@ -164,8 +193,15 @@ func NewApp(cfg *Config, dataDir, cacheDir string, engine *engineclient.Client) 
 		preInflight:   map[string]chan struct{}{},
 		startedAtMs:   time.Now().UnixMilli(),
 		sessions:      map[string]*Session{}, nzbURLs: map[string]string{}, inflight: map[string]*openCall{},
-		provAggs: map[string]*providerAgg{},
+		provAggs:      map[string]*providerAgg{},
+		blockCache:    bc,
+		internalToken: hex.EncodeToString(tokenSum[:]),
+		diagCache:     map[string]diagEntry{},
+		sessRateLast:  map[string]sessRateSample{},
+		stopCh:        make(chan struct{}),
 	}
+	go app.rateLoop()
+	return app
 }
 
 func resolveUIDir() string {
@@ -240,6 +276,7 @@ func (a *App) MaybeSnapshot(force bool) {
 
 // Close snapshots counters and closes the store (shutdown path).
 func (a *App) Close() {
+	a.stopOnce.Do(func() { close(a.stopCh) })
 	a.SnapshotStats()
 	if a.store != nil {
 		a.store.Close()
@@ -376,7 +413,10 @@ func (a *App) serveInternalNZB(w http.ResponseWriter, r *http.Request, u *url.UR
 		_, _ = w.Write([]byte("not found"))
 		return
 	}
-	expected := a.engine.ControlToken()
+	expected := a.internalToken
+	if expected == "" && a.engine != nil {
+		expected = a.engine.ControlToken()
+	}
 	given := u.Query().Get("token")
 	if expected == "" || subtle.ConstantTimeCompare([]byte(given), []byte(expected)) != 1 {
 		w.WriteHeader(404)
@@ -613,15 +653,15 @@ func (a *App) openNew(ctx context.Context, nzbURL, hash string, started time.Tim
 	for i, p := range providers {
 		servers[i] = p.URL()
 	}
-	internalURL := fmt.Sprintf("http://127.0.0.1:%d/internal/nzb/%s.nzb?token=%s", a.httpPort, hash, a.engine.ControlToken())
+	internalURL := fmt.Sprintf("http://127.0.0.1:%d/internal/nzb/%s.nzb?token=%s", a.httpPort, hash, a.internalToken)
 	var selection *engineclient.Selection
 	if sel.Season > 0 || sel.Episode > 0 {
 		selection = &engineclient.Selection{Season: sel.Season, Episode: sel.Episode}
 	}
 	opened, err := a.engine.OpenSession(ctx, internalURL, servers, engineclient.OpenConfig{
-		Profile: "throughput", MaxConnections: total, FastNZBFetch: true, CacheNZB: true,
+		Profile: "throughput", MaxConnections: total, FastMKVStartup: true, FastNZBFetch: true, CacheNZB: true,
 		AllowPrivateNetwork: true, HoleFilling: true, MaxMissingArticles: 50, MaxConsecutiveMissing: 4,
-	}, selection)
+	}, selection, hash)
 	if err != nil {
 		return nil, err
 	}
@@ -629,7 +669,8 @@ func (a *App) openNew(ctx context.Context, nzbURL, hash string, started time.Tim
 	s := &Session{
 		Hash: hash, Filename: opened.Filename, Size: opened.Size,
 		EngineID: opened.ID, EnginePath: opened.Path, NZBURL: nzbURL, ProviderIDs: providerIDs,
-		StartedAtMs: now.UnixMilli(),
+		CachedLayout: opened.CacheLookup == "hit",
+		StartedAtMs:  now.UnixMilli(),
 	}
 	s.Last.Store(now.UnixMilli())
 	a.mu.Lock()
@@ -637,7 +678,7 @@ func (a *App) openNew(ctx context.Context, nzbURL, hash string, started time.Tim
 	a.mu.Unlock()
 	a.counters.streamsOpened.Add(1)
 	a.rememberSession(s)
-	logLine("info", "nuvio engine session opened", "hash", hash, "file", s.Filename, "size", s.Size)
+	logLine("info", "nuvio engine session opened", "hash", hash, "file", s.Filename, "size", s.Size, "nzbCache", opened.CacheLookup)
 	a.activity.RecordActivity("play", fmt.Sprintf("Stream started in %s · %q · %s · nuvio engine", elapsedSec(started), s.Filename, fmtSize(s.Size)))
 	return s, nil
 }
@@ -745,20 +786,25 @@ func (a *App) handleStream(w http.ResponseWriter, r *http.Request, hash string) 
 		return
 	}
 	s.Last.Store(time.Now().UnixMilli())
+	if r.Method == http.MethodGet && r.Header.Get("If-Range") == "" && a.blockCache.Enabled() {
+		a.serveBlocks(w, r, s)
+		return
+	}
+	a.serveDirect(w, r, s)
+}
+
+func (a *App) serveDirect(w http.ResponseWriter, r *http.Request, s *Session) {
 	if a.engine == nil || a.engine.Port() == 0 {
 		w.Header().Set("Content-Type", "text/plain")
 		w.WriteHeader(502)
 		_, _ = w.Write([]byte("engine unavailable"))
 		return
 	}
-	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, fmt.Sprintf("http://127.0.0.1:%d%s", a.engine.Port(), s.EnginePath), nil)
+	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, a.engineURL(s).String(), nil)
 	if err != nil {
 		w.WriteHeader(502)
 		return
 	}
-	// EnginePath may contain raw spaces/unicode from the filename; escape per
-	// segment while preserving slashes. Already-escaped input keeps its %.
-	upReq.URL.Path = "/" + strings.Join(escapeSegments(strings.TrimPrefix(s.EnginePath, "/")), "/")
 	if rangeHdr := r.Header.Get("Range"); rangeHdr != "" {
 		upReq.Header.Set("Range", rangeHdr)
 	}
@@ -767,7 +813,7 @@ func (a *App) handleStream(w http.ResponseWriter, r *http.Request, hash string) 
 	}
 	resp, err := http.DefaultTransport.RoundTrip(upReq)
 	if err != nil {
-		logLine("warn", "stream proxy error", "hash", hash, "err", scrubURL(err.Error()))
+		logLine("warn", "stream proxy error", "hash", s.Hash, "err", scrubURL(err.Error()))
 		w.Header().Set("Content-Type", "text/plain")
 		w.WriteHeader(502)
 		_, _ = w.Write([]byte("engine upstream error"))
@@ -775,7 +821,7 @@ func (a *App) handleStream(w http.ResponseWriter, r *http.Request, hash string) 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == 404 {
-		a.dropSession(hash, false)
+		a.dropSession(s.Hash, false)
 	}
 	for _, k := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Last-Modified", "ETag"} {
 		for _, v := range resp.Header.Values(k) {
@@ -800,6 +846,172 @@ func (a *App) handleStream(w http.ResponseWriter, r *http.Request, hash string) 
 			a.counters.served.Add(int64(n))
 		}}
 		_, _ = io.Copy(w, body)
+	}
+}
+
+var (
+	errUpstream404       = fmt.Errorf("engine upstream 404")
+	errBlockUnsupported  = fmt.Errorf("engine block fetch unsupported")
+	rangeHeaderRe        = regexp.MustCompile(`^bytes=(\d*)-(\d*)$`)
+	singleRangeHeaderFmt = "bytes=%d-%d"
+)
+
+// engineURL builds the loopback URL for a session capability path, escaping
+// per segment (engine paths may contain raw spaces/unicode in filenames).
+func (a *App) engineURL(s *Session) *url.URL {
+	decoded := strings.TrimPrefix(s.EnginePath, "/")
+	escaped := "/" + strings.Join(escapeSegments(decoded), "/")
+	u := &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", a.engine.Port()), Path: "/" + decoded}
+	if escaped != u.Path {
+		u.RawPath = escaped
+	}
+	return u
+}
+
+// parseRangeHeader mirrors TS serve() range parsing. valid=false means the
+// range is unsatisfiable (416); a non-matching header means full-body 200.
+func parseRangeHeader(hdr string, size int64) (start, end int64, isRange, valid bool) {
+	if hdr == "" {
+		return 0, size, false, true
+	}
+	m := rangeHeaderRe.FindStringSubmatch(hdr)
+	if m == nil {
+		return 0, size, false, true
+	}
+	isRange = true
+	if m[1] == "" && m[2] != "" {
+		suffix, _ := strconv.ParseInt(m[2], 10, 64)
+		start = size - suffix
+		if start < 0 {
+			start = 0
+		}
+		end = size
+	} else {
+		start, _ = strconv.ParseInt(m[1], 10, 64)
+		end = size
+		if m[2] != "" {
+			e, _ := strconv.ParseInt(m[2], 10, 64)
+			end = e + 1
+			if end > size {
+				end = size
+			}
+		}
+	}
+	if size == 0 || start >= size || start >= end {
+		return 0, 0, true, false
+	}
+	return start, end, true, true
+}
+
+// fetchEngineBytes GETs one aligned block from the engine.
+func (a *App) fetchEngineBytes(r *http.Request, s *Session, start, endExcl int64) ([]byte, int, error) {
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, a.engineURL(s).String(), nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Range", fmt.Sprintf(singleRangeHeaderFmt, start, endExcl-1))
+	resp, err := http.DefaultTransport.RoundTrip(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, endExcl-start+1))
+	if rerr != nil {
+		return nil, resp.StatusCode, rerr
+	}
+	return body, resp.StatusCode, nil
+}
+
+// serveBlocks serves a GET range from the disk block cache, fetching missing
+// blocks from the engine. Falls back to direct proxying when the engine
+// block fetch is unsupported (non-206) before any bytes were written.
+func (a *App) serveBlocks(w http.ResponseWriter, r *http.Request, s *Session) {
+	size := s.Size
+	start, end, isRange, valid := parseRangeHeader(r.Header.Get("Range"), size)
+	if !valid {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
+		w.WriteHeader(416)
+		return
+	}
+	ext := ""
+	if idx := strings.LastIndex(s.Filename, "."); idx >= 0 {
+		ext = strings.ToLower(s.Filename[idx+1:])
+	}
+	ct := mimeByExt[ext]
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("Content-Length", strconv.FormatInt(end-start, 10))
+	status := 200
+	if isRange {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end-1, size))
+		status = 206
+	}
+	responded := false
+	writeHeader := func() {
+		if !responded {
+			w.WriteHeader(status)
+			responded = true
+		}
+	}
+	bc := a.blockCache
+	for off := start; off < end; {
+		bs := (off / bc.BlockSize()) * bc.BlockSize()
+		be := bs + bc.BlockSize()
+		if be > size {
+			be = size
+		}
+		expected := be - bs
+		data, err := bc.Fetch(s.Hash, bs, expected, func() ([]byte, error) {
+			body, st, ferr := a.fetchEngineBytes(r, s, bs, be)
+			if ferr != nil {
+				return nil, ferr
+			}
+			if st == 404 {
+				return nil, errUpstream404
+			}
+			if st != 206 || int64(len(body)) != expected {
+				return nil, errBlockUnsupported
+			}
+			return body, nil
+		})
+		if err != nil {
+			if errors.Is(err, errUpstream404) {
+				a.dropSession(s.Hash, false)
+				if !responded {
+					w.WriteHeader(404)
+					return
+				}
+			}
+			if errors.Is(err, errBlockUnsupported) && !responded {
+				a.serveDirect(w, r, s)
+				return
+			}
+			logLine("warn", "stream block fetch failed", "hash", s.Hash, "err", scrubURL(err.Error()))
+			if !responded {
+				w.Header().Set("Content-Type", "text/plain")
+				w.WriteHeader(502)
+				_, _ = w.Write([]byte("engine upstream error"))
+			}
+			return
+		}
+		writeHeader()
+		sliceEnd := be
+		if sliceEnd > end {
+			sliceEnd = end
+		}
+		slice := data[off-bs : sliceEnd-bs]
+		if _, werr := w.Write(slice); werr != nil {
+			return
+		}
+		s.Served.Add(int64(len(slice)))
+		a.counters.served.Add(int64(len(slice)))
+		off += int64(len(slice))
+	}
+	if !responded {
+		writeHeader()
 	}
 }
 
@@ -837,7 +1049,7 @@ func (a *App) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 func sessionInfo(s *Session, live bool) map[string]any {
 	return map[string]any{
 		"hash": s.Hash, "filename": s.Filename, "size": s.Size,
-		"cachedLayout": false,
+		"cachedLayout": s.CachedLayout,
 		"url":          "/stream/" + s.Hash + "/" + url.PathEscape(s.Filename),
 		"live":         live,
 	}
@@ -917,7 +1129,7 @@ func (a *App) handleStats(w http.ResponseWriter, r *http.Request) {
 		sessionsOut = append(sessionsOut, sessionInfo(s, true))
 		streamsOut = append(streamsOut, map[string]any{
 			"id": s.Hash, "nzbHash": s.Hash, "filename": s.Filename, "size": s.Size,
-			"start": s.StartedAtMs, "bytesServed": s.Served.Load(), "bytesPerSec": 0, "openedAt": s.StartedAtMs,
+			"start": s.StartedAtMs, "bytesServed": s.Served.Load(), "bytesPerSec": math.Float64frombits(uint64(s.rateBits.Load())), "openedAt": s.StartedAtMs,
 		})
 	}
 	if a.store != nil {
@@ -934,6 +1146,7 @@ func (a *App) handleStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	providersOut := []map[string]any{}
+	liveDiag := a.pollDiagnostics()
 	for _, p := range a.cfg.Providers {
 		row := map[string]any{
 			"providerId": p.ID, "name": providerDisplayName(p), "isBackup": p.IsBackup,
@@ -943,17 +1156,29 @@ func (a *App) handleStats(w http.ResponseWriter, r *http.Request) {
 			"bytesPerSec": 0, "inFlight": 0,
 		}
 		a.mu.Lock()
+		var latSamples int64
+		var latTotal float64
 		if agg := a.provAggs[p.ID]; agg != nil {
 			row["segmentsFetched"] = agg.segmentsFetched
 			row["bytesDownloaded"] = agg.bytesDownloaded
 			row["missingSegments"] = agg.missingSegments
 			row["undecodableSegments"] = agg.undecodableSegments
 			row["connectionErrors"] = agg.connectionErrors
-			if agg.latencySamples > 0 {
-				row["avgLatencyMs"] = agg.latencyTotalMs / float64(agg.latencySamples)
-			}
+			latSamples = agg.latencySamples
+			latTotal = agg.latencyTotalMs
 		}
 		a.mu.Unlock()
+		if live, ok := liveDiag[p.ID]; ok && live != nil {
+			row["segmentsFetched"] = row["segmentsFetched"].(int64) + live.articles
+			row["bytesDownloaded"] = row["bytesDownloaded"].(int64) + live.bytes
+			row["missingSegments"] = row["missingSegments"].(int64) + live.missing
+			row["connectionErrors"] = row["connectionErrors"].(int64) + live.errors
+			latSamples += live.ttfbCount
+			latTotal += live.ttfbSum
+		}
+		if latSamples > 0 {
+			row["avgLatencyMs"] = latTotal / float64(latSamples)
+		}
 		providersOut = append(providersOut, row)
 	}
 	snap := a.counters.snapshot()
@@ -962,14 +1187,16 @@ func (a *App) handleStats(w http.ResponseWriter, r *http.Request) {
 		hitRate = float64(snap.CacheHits) / float64(q)
 	}
 	diskBytes, diskCount := a.diskCacheStats()
+	curBPS, peakBPS, artLastMin, errLastMin := a.tileRates()
+	bytesLastMin := a.bytesLastMinute()
 	bandwidth := BandwidthSummary{Day: dayKey(now), MonthStart: dayKey(time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location()))}
 	if a.store != nil {
 		bandwidth = a.store.Bandwidth(now)
 	}
 	writeJSON(w, 200, map[string]any{
 		"tiles": map[string]any{
-			"activeStreams": len(live), "currentBytesPerSec": 0, "peakBytesPerSec": 0,
-			"articlesLastMinute": 0, "errorsLastMinute": 0, "bytesLastMinute": 0,
+			"activeStreams": len(live), "currentBytesPerSec": curBPS, "peakBytesPerSec": peakBPS,
+			"articlesLastMinute": artLastMin, "errorsLastMinute": errLastMin, "bytesLastMinute": bytesLastMin,
 		},
 		"streams":   streamsOut,
 		"providers": providersOut,
