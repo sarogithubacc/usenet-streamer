@@ -109,14 +109,20 @@ formats in the same DATA_DIR:
 - `/play` candidate failover (422 -> blocklist + next candidate) and
   `/stream/<hash>/...` Range proxy to the engine, loopback NZB serving,
   session close/reaper, static React UI serving, `/healthz`
+- stats store: schema-identical SQLite (`daily_stats` rollups,
+  `recent_sessions`, `activity`), activity ring with TS scrubbing/retention,
+  `/api/stats` (tiles/streams/providers/sessions/cache/pool/totals/
+  bandwidth/system/version/recentLogs), `/api/activity` (+clear),
+  `/api/sessions`; counters track proxy-served bytes live and fold engine
+  per-provider reports (articles/bytes/errors) in at session close
 - engine client (`internal/engineclient`) mirroring `src/nuvio-engine.ts`
 
 Verified: `go test ./...` (config, hash vector, blocklist, provider URL
-escaping) and `scripts/shell-smoke.sh` (mock NNTP -> Go shell -> engine,
-full + Range byte-exact).
+escaping, stats round-trip/persistence, activity scrub/seed, sampler) and
+`scripts/shell-smoke.sh` (mock NNTP -> Go shell -> engine, full + Range
+byte-exact, stats/activity assertions).
 
-Not yet in milestone 1 (TS shell remains production until these land):
-dashboard APIs + stats-store (SQLite activity/bandwidth/sessions),
+Not yet (TS shell remains production until these land):
 indexer search/merge and the Stremio `/stream/:type/:id.json` route,
 listing pre-check (STAT sample), provider/indexer settings CRUD, series
 selection mapping, and Docker packaging of the Go shell binary. The Go

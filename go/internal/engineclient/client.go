@@ -335,11 +335,34 @@ func (c *Client) OpenSession(ctx context.Context, nzbURL string, servers []strin
 	return &opened, nil
 }
 
-// CloseSession closes a session. Best-effort: never fails the caller.
-func (c *Client) CloseSession(ctx context.Context, id string) {
+// ProviderReport is one provider's contribution to a closed session, as
+// reported by DELETE /sessions/<id> (server = index into the open request's
+// servers array; never host/account).
+type ProviderReport struct {
+	Server   int     `json:"server"`
+	Articles int64   `json:"articles"`
+	Bytes    int64   `json:"bytes"`
+	Missing  int64   `json:"missing"`
+	Errors   int64   `json:"errors"`
+	TTFBMs   float64 `json:"ttfbMs"`
+}
+
+// CloseSession closes a session and returns per-provider reports (empty on
+// 204/no-body or failure). Best-effort: never fails the caller hard.
+func (c *Client) CloseSession(ctx context.Context, id string) []ProviderReport {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	_, _, _ = c.request(ctx, http.MethodDelete, "/sessions/"+url.PathEscape(id), nil)
+	status, text, err := c.request(ctx, http.MethodDelete, "/sessions/"+url.PathEscape(id), nil)
+	if err != nil || status < 200 || status >= 300 || len(text) == 0 {
+		return nil
+	}
+	var parsed struct {
+		Providers []ProviderReport `json:"providers"`
+	}
+	if json.Unmarshal(text, &parsed) != nil {
+		return nil
+	}
+	return parsed.Providers
 }
 
 // Stop terminates the child (stdin EOF, then SIGTERM via process kill).

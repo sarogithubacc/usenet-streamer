@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sarogithubacc/usenet-streamer/go/internal/engineclient"
@@ -23,13 +24,16 @@ import (
 
 // Session is one shell-side playback session backed by an engine session.
 type Session struct {
-	Hash       string
-	Filename   string
-	Size       int64
-	EngineID   string
-	EnginePath string
-	NZBURL     string
-	Last       time.Time
+	Hash        string
+	Filename    string
+	Size        int64
+	EngineID    string
+	EnginePath  string
+	NZBURL      string
+	ProviderIDs []string // engine servers[] order at open time
+	StartedAtMs int64
+	Served      atomic.Int64
+	Last        atomic.Int64 // epoch ms
 }
 
 type openCall struct {
@@ -45,6 +49,38 @@ type httpError struct {
 
 func (e *httpError) Error() string { return e.msg }
 
+type liveCounters struct {
+	downloaded    atomic.Int64
+	served        atomic.Int64
+	streamsOpened atomic.Int64
+	articles      atomic.Int64
+	errors        atomic.Int64
+	cacheHits     atomic.Int64
+	cacheMisses   atomic.Int64
+}
+
+func (c *liveCounters) snapshot() Counters {
+	return Counters{
+		BytesDownloaded: c.downloaded.Load(),
+		BytesServed:     c.served.Load(),
+		StreamsOpened:   c.streamsOpened.Load(),
+		Articles:        c.articles.Load(),
+		Errors:          c.errors.Load(),
+		CacheHits:       c.cacheHits.Load(),
+		CacheMisses:     c.cacheMisses.Load(),
+	}
+}
+
+type providerAgg struct {
+	segmentsFetched     int64
+	bytesDownloaded     int64
+	missingSegments     int64
+	undecodableSegments int64
+	connectionErrors    int64
+	latencySamples      int64
+	latencyTotalMs      float64
+}
+
 // App is the Go shell HTTP application.
 type App struct {
 	cfg      *Config
@@ -56,10 +92,20 @@ type App struct {
 	httpPort int
 	uiDir    string
 
+	store    *StatsStore
+	activity *ActivityLog
+	sampler  *SystemSampler
+	counters liveCounters
+
+	startedAtMs  int64
+	snapMu       sync.Mutex
+	lastSnapshot time.Time
+
 	mu       sync.Mutex
 	sessions map[string]*Session
 	nzbURLs  map[string]string
 	inflight map[string]*openCall
+	provAggs map[string]*providerAgg
 }
 
 var (
@@ -79,8 +125,12 @@ var (
 	}
 )
 
-// NewApp builds the shell. engineBin may be "" to disable engine-backed
-// playback (then /play always fails with 502; milestone parity testing only).
+const (
+	activityWindow24hMS = 86_400_000
+	activityWindow10dMS = activityRetentionMS
+)
+
+// NewApp builds the shell with its stats store, activity log and sampler.
 func NewApp(cfg *Config, dataDir, cacheDir string, engine *engineclient.Client) *App {
 	port := 8787
 	if v := os.Getenv("PORT"); v != "" {
@@ -88,11 +138,15 @@ func NewApp(cfg *Config, dataDir, cacheDir string, engine *engineclient.Client) 
 			port = n
 		}
 	}
+	store := OpenStatsStore(filepath.Join(dataDir, "stats.db"))
 	return &App{
 		cfg: cfg, dataDir: dataDir, cacheDir: cacheDir,
 		fetcher: NewNZBFetcher(cacheDir), blocked: NewBlocklist(cacheDir),
 		engine: engine, httpPort: port, uiDir: resolveUIDir(),
-		sessions: map[string]*Session{}, nzbURLs: map[string]string{}, inflight: map[string]*openCall{},
+		store: store, activity: NewActivityLog(store), sampler: NewSystemSampler(),
+		startedAtMs: time.Now().UnixMilli(),
+		sessions:    map[string]*Session{}, nzbURLs: map[string]string{}, inflight: map[string]*openCall{},
+		provAggs: map[string]*providerAgg{},
 	}
 }
 
@@ -125,6 +179,61 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 	_ = json.NewEncoder(w).Encode(body)
 }
 
+func fmtSize(n int64) string {
+	switch {
+	case n >= 1<<30:
+		return fmt.Sprintf("%.2f GB", float64(n)/(1<<30))
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
+	default:
+		return fmt.Sprintf("%d KB", (n+512)/1024)
+	}
+}
+
+func elapsedSec(started time.Time) string {
+	return fmt.Sprintf("%.1fs", time.Since(started).Seconds())
+}
+
+func hostOf(raw string) string {
+	if u, err := url.Parse(raw); err == nil && u.Host != "" {
+		return u.Host
+	}
+	return "indexer"
+}
+
+// SnapshotStats folds live counters into the daily rollup.
+func (a *App) SnapshotStats() {
+	if a.store == nil {
+		return
+	}
+	a.store.Record(a.counters.snapshot())
+}
+
+// MaybeSnapshot persists at most every 5s unless forced (dashboard polls).
+func (a *App) MaybeSnapshot(force bool) {
+	a.snapMu.Lock()
+	defer a.snapMu.Unlock()
+	if !force && time.Since(a.lastSnapshot) < 5*time.Second {
+		return
+	}
+	a.lastSnapshot = time.Now()
+	a.SnapshotStats()
+}
+
+// Close snapshots counters and closes the store (shutdown path).
+func (a *App) Close() {
+	a.SnapshotStats()
+	if a.store != nil {
+		a.store.Close()
+	}
+}
+
+func (a *App) rememberSession(s *Session) {
+	if a.store != nil {
+		a.store.RememberSession(s.Hash, s.Filename, s.Size, false, s.Last.Load())
+	}
+}
+
 func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Headers", "*")
@@ -146,7 +255,11 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if p == "/healthz" {
-		writeJSON(w, 200, map[string]any{"ok": true, "enginePort": a.engine.Port()})
+		enginePort := 0
+		if a.engine != nil {
+			enginePort = a.engine.Port()
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "enginePort": enginePort})
 		return
 	}
 
@@ -181,12 +294,18 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.handlePlay(w, r, u)
 	case streamPathRe.MatchString(p):
 		a.handleStream(w, r, streamPathRe.FindStringSubmatch(p)[1])
+	case p == "/api/sessions" && r.Method == http.MethodGet:
+		a.handleListSessions(w, r)
 	case p == "/api/sessions/close" && r.Method == http.MethodPost:
 		a.handleCloseSession(w, r)
+	case p == "/api/activity" && r.Method == http.MethodGet:
+		a.handleActivity(w, r)
+	case p == "/api/activity/clear" && r.Method == http.MethodPost:
+		writeJSON(w, 200, map[string]any{"cleared": a.activity.Clear()})
 	case p == "/api/stats":
 		a.handleStats(w, r)
 	case strings.HasPrefix(p, "/api/"):
-		writeJSON(w, 501, map[string]any{"error": "not implemented in go shell yet (milestone 2)"})
+		writeJSON(w, 501, map[string]any{"error": "not implemented in go shell yet (milestone 3)"})
 	default:
 		w.Header().Set("Content-Type", "text/plain")
 		w.WriteHeader(404)
@@ -271,7 +390,8 @@ func playCandidates(u *url.URL) []string {
 			}
 			if json.Unmarshal(raw, &parsed) == nil && len(parsed.U) > 0 {
 				for _, x := range parsed.U {
-					if strings.HasPrefix(strings.ToLower(x), "http://") || strings.HasPrefix(strings.ToLower(x), "https://") {
+					low := strings.ToLower(x)
+					if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
 						add(x)
 					}
 				}
@@ -319,6 +439,7 @@ func (a *App) handlePlay(w http.ResponseWriter, r *http.Request, u *url.URL) {
 			return
 		}
 		lastErr = err
+		a.counters.errors.Add(1)
 		var oe *engineclient.OpenError
 		if errors.As(err, &oe) && oe.Status == 422 {
 			a.blocked.Mark(cand, oe.Msg)
@@ -344,12 +465,22 @@ func (a *App) handlePlay(w http.ResponseWriter, r *http.Request, u *url.URL) {
 }
 
 func (a *App) addNZB(ctx context.Context, nzbURL string) (*Session, error) {
+	started := time.Now()
 	if !strings.HasPrefix(strings.ToLower(nzbURL), "http://") && !strings.HasPrefix(strings.ToLower(nzbURL), "https://") {
 		return nil, &httpError{400, "NZB link must start with http:// or https://"}
+	}
+	wasCached := a.fetcher.Cached(nzbURL, false) != nil
+	if wasCached {
+		a.counters.cacheHits.Add(1)
+	} else {
+		a.counters.cacheMisses.Add(1)
 	}
 	buf, err := a.fetcher.Fetch(nzbURL)
 	if err != nil {
 		return nil, err
+	}
+	if !wasCached {
+		a.activity.RecordActivity("nzb", fmt.Sprintf("NZB downloaded · %s in %s · %s", fmtSize(int64(len(buf))), elapsedSec(started), hostOf(nzbURL)))
 	}
 	ids, _, err := ParseNZBIDs(buf)
 	if err != nil {
@@ -359,8 +490,13 @@ func (a *App) addNZB(ctx context.Context, nzbURL string) (*Session, error) {
 
 	a.mu.Lock()
 	if s, ok := a.sessions[hash]; ok {
-		s.Last = time.Now()
+		prevLast := s.Last.Load()
+		s.Last.Store(time.Now().UnixMilli())
 		a.mu.Unlock()
+		if time.Now().UnixMilli()-prevLast > 10_000 {
+			a.activity.RecordActivity("play", fmt.Sprintf("Stream resumed in %s · %q · %s", elapsedSec(started), s.Filename, fmtSize(s.Size)))
+		}
+		a.rememberSession(s)
 		return s, nil
 	}
 	if call, ok := a.inflight[hash]; ok {
@@ -372,7 +508,7 @@ func (a *App) addNZB(ctx context.Context, nzbURL string) (*Session, error) {
 	a.inflight[hash] = call
 	a.mu.Unlock()
 
-	sess, oerr := a.openNew(ctx, nzbURL, hash)
+	sess, oerr := a.openNew(ctx, nzbURL, hash, started)
 
 	a.mu.Lock()
 	call.sess = sess
@@ -383,7 +519,7 @@ func (a *App) addNZB(ctx context.Context, nzbURL string) (*Session, error) {
 	return sess, oerr
 }
 
-func (a *App) openNew(ctx context.Context, nzbURL, hash string) (*Session, error) {
+func (a *App) openNew(ctx context.Context, nzbURL, hash string, started time.Time) (*Session, error) {
 	if a.engine == nil {
 		return nil, fmt.Errorf("engine unavailable")
 	}
@@ -391,6 +527,7 @@ func (a *App) openNew(ctx context.Context, nzbURL, hash string) (*Session, error
 	a.nzbURLs[hash] = nzbURL
 	a.mu.Unlock()
 	providers := make([]engineclient.Provider, 0, len(a.cfg.Providers))
+	providerIDs := []string{}
 	total := 0
 	for _, p := range a.cfg.Providers {
 		if p.Enabled != nil && !*p.Enabled {
@@ -400,6 +537,7 @@ func (a *App) openNew(ctx context.Context, nzbURL, hash string) (*Session, error
 			Host: p.Host, Port: p.Port, TLS: p.TLS, Username: p.Username, Password: p.Password,
 			MaxConnections: p.MaxConnections, Priority: len(providers),
 		})
+		providerIDs = append(providerIDs, p.ID)
 		conns := p.MaxConnections
 		if conns < 1 {
 			conns = 1
@@ -421,18 +559,51 @@ func (a *App) openNew(ctx context.Context, nzbURL, hash string) (*Session, error
 	if err != nil {
 		return nil, err
 	}
+	now := time.Now()
 	s := &Session{
 		Hash: hash, Filename: opened.Filename, Size: opened.Size,
-		EngineID: opened.ID, EnginePath: opened.Path, NZBURL: nzbURL, Last: time.Now(),
+		EngineID: opened.ID, EnginePath: opened.Path, NZBURL: nzbURL, ProviderIDs: providerIDs,
+		StartedAtMs: now.UnixMilli(),
 	}
+	s.Last.Store(now.UnixMilli())
 	a.mu.Lock()
 	a.sessions[hash] = s
 	a.mu.Unlock()
+	a.counters.streamsOpened.Add(1)
+	a.rememberSession(s)
 	logLine("info", "nuvio engine session opened", "hash", hash, "file", s.Filename, "size", s.Size)
+	a.activity.RecordActivity("play", fmt.Sprintf("Stream started in %s · %q · %s · nuvio engine", elapsedSec(started), s.Filename, fmtSize(s.Size)))
 	return s, nil
 }
 
-func (a *App) dropSession(hash string) bool {
+func (a *App) recordEngineReports(s *Session, reports []engineclient.ProviderReport) {
+	for _, rep := range reports {
+		a.counters.downloaded.Add(rep.Bytes)
+		a.counters.articles.Add(rep.Articles)
+		a.counters.errors.Add(rep.Errors)
+		if rep.Server < 0 || rep.Server >= len(s.ProviderIDs) {
+			continue
+		}
+		pid := s.ProviderIDs[rep.Server]
+		a.mu.Lock()
+		agg := a.provAggs[pid]
+		if agg == nil {
+			agg = &providerAgg{}
+			a.provAggs[pid] = agg
+		}
+		agg.segmentsFetched += rep.Articles
+		agg.bytesDownloaded += rep.Bytes
+		agg.missingSegments += rep.Missing
+		agg.connectionErrors += rep.Errors
+		if rep.TTFBMs > 0 {
+			agg.latencySamples++
+			agg.latencyTotalMs += rep.TTFBMs
+		}
+		a.mu.Unlock()
+	}
+}
+
+func (a *App) dropSession(hash string, wait bool) bool {
 	a.mu.Lock()
 	s, ok := a.sessions[hash]
 	if ok {
@@ -443,11 +614,19 @@ func (a *App) dropSession(hash string) bool {
 	if !ok {
 		return false
 	}
-	go a.engine.CloseSession(context.Background(), s.EngineID)
+	if wait {
+		reports := a.engine.CloseSession(context.Background(), s.EngineID)
+		a.recordEngineReports(s, reports)
+	} else {
+		go func() {
+			reports := a.engine.CloseSession(context.Background(), s.EngineID)
+			a.recordEngineReports(s, reports)
+		}()
+	}
 	return true
 }
 
-// DropAllSessions closes every session (settings reset / shutdown).
+// DropAllSessions closes every session, waiting for engine reports (shutdown).
 func (a *App) DropAllSessions() {
 	a.mu.Lock()
 	hashes := make([]string, 0, len(a.sessions))
@@ -456,34 +635,42 @@ func (a *App) DropAllSessions() {
 	}
 	a.mu.Unlock()
 	for _, h := range hashes {
-		a.dropSession(h)
+		a.dropSession(h, true)
 	}
 }
 
 // ReapExpired drops sessions idle longer than an hour.
 func (a *App) ReapExpired() {
-	now := time.Now()
+	now := time.Now().UnixMilli()
 	a.mu.Lock()
 	var stale []string
 	for h, s := range a.sessions {
-		if now.Sub(s.Last) > time.Hour {
+		if now-s.Last.Load() > 3_600_000 {
 			stale = append(stale, h)
 		}
 	}
 	a.mu.Unlock()
 	for _, h := range stale {
-		a.dropSession(h)
+		a.dropSession(h, false)
 	}
+}
+
+type countingReader struct {
+	r  io.Reader
+	fn func(int)
+}
+
+func (c countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n > 0 && c.fn != nil {
+		c.fn(n)
+	}
+	return n, err
 }
 
 func (a *App) handleStream(w http.ResponseWriter, r *http.Request, hash string) {
 	a.mu.Lock()
 	s, ok := a.sessions[hash]
-	if ok {
-		s.Last = time.Now()
-		cp := *s
-		s = &cp
-	}
 	a.mu.Unlock()
 	if !ok {
 		w.Header().Set("Content-Type", "text/plain")
@@ -491,17 +678,14 @@ func (a *App) handleStream(w http.ResponseWriter, r *http.Request, hash string) 
 		_, _ = w.Write([]byte("Session expired. Start playback again."))
 		return
 	}
-	port := 0
-	if a.engine != nil {
-		port = a.engine.Port()
-	}
-	if port == 0 {
+	s.Last.Store(time.Now().UnixMilli())
+	if a.engine == nil || a.engine.Port() == 0 {
 		w.Header().Set("Content-Type", "text/plain")
 		w.WriteHeader(502)
 		_, _ = w.Write([]byte("engine unavailable"))
 		return
 	}
-	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, fmt.Sprintf("http://127.0.0.1:%d%s", port, s.EnginePath), nil)
+	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, fmt.Sprintf("http://127.0.0.1:%d%s", a.engine.Port(), s.EnginePath), nil)
 	if err != nil {
 		w.WriteHeader(502)
 		return
@@ -525,7 +709,7 @@ func (a *App) handleStream(w http.ResponseWriter, r *http.Request, hash string) 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == 404 {
-		a.dropSession(hash)
+		a.dropSession(hash, false)
 	}
 	for _, k := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Last-Modified", "ETag"} {
 		for _, v := range resp.Header.Values(k) {
@@ -533,7 +717,10 @@ func (a *App) handleStream(w http.ResponseWriter, r *http.Request, hash string) 
 		}
 	}
 	if w.Header().Get("Content-Type") == "" {
-		ext := strings.ToLower(s.Filename[strings.LastIndex(s.Filename, ".")+1:])
+		ext := ""
+		if idx := strings.LastIndex(s.Filename, "."); idx >= 0 {
+			ext = strings.ToLower(s.Filename[idx+1:])
+		}
 		ct := mimeByExt[ext]
 		if ct == "" {
 			ct = "application/octet-stream"
@@ -542,7 +729,11 @@ func (a *App) handleStream(w http.ResponseWriter, r *http.Request, hash string) 
 	}
 	w.WriteHeader(resp.StatusCode)
 	if r.Method != http.MethodHead {
-		_, _ = io.Copy(w, resp.Body)
+		body := countingReader{resp.Body, func(n int) {
+			s.Served.Add(int64(n))
+			a.counters.served.Add(int64(n))
+		}}
+		_, _ = io.Copy(w, body)
 	}
 }
 
@@ -570,23 +761,181 @@ func (a *App) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 	}
 	a.mu.Unlock()
 	for _, h := range hashes {
-		if a.dropSession(h) {
+		if a.dropSession(h, false) {
 			closed++
 		}
 	}
 	writeJSON(w, 200, map[string]any{"closed": closed})
 }
 
-func (a *App) handleStats(w http.ResponseWriter, r *http.Request) {
-	a.mu.Lock()
-	sessions := make([]map[string]any, 0, len(a.sessions))
-	for _, s := range a.sessions {
-		sessions = append(sessions, map[string]any{"hash": s.Hash, "filename": s.Filename, "size": s.Size})
+func sessionInfo(s *Session, live bool) map[string]any {
+	return map[string]any{
+		"hash": s.Hash, "filename": s.Filename, "size": s.Size,
+		"cachedLayout": false,
+		"url":          "/stream/" + s.Hash + "/" + url.PathEscape(s.Filename),
+		"live":         live,
 	}
-	a.mu.Unlock()
+}
+
+func (a *App) liveSessionsSorted() []*Session {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]*Session, 0, len(a.sessions))
+	for _, s := range a.sessions {
+		out = append(out, s)
+	}
+	// Sort by Last descending (insertion sort is fine at session scale).
+	for i := 1; i < len(out); i++ {
+		for j := i; j > 0 && out[j].Last.Load() > out[j-1].Last.Load(); j-- {
+			out[j], out[j-1] = out[j-1], out[j]
+		}
+	}
+	return out
+}
+
+func (a *App) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	live := a.liveSessionsSorted()
+	out := make([]map[string]any, 0, len(live))
+	for _, s := range live {
+		out = append(out, sessionInfo(s, true))
+	}
+	writeJSON(w, 200, out)
+}
+
+func (a *App) handleActivity(w http.ResponseWriter, r *http.Request) {
+	now := time.Now().UnixMilli()
+	rangeKey := "24h"
+	window := int64(activityWindow24hMS)
+	if r.URL.Query().Get("range") == "10d" {
+		rangeKey = "10d"
+		window = activityWindow10dMS
+	}
+	counts := map[string]int{
+		"24h": a.activity.Count(now - activityWindow24hMS),
+		"10d": a.activity.Count(now - activityWindow10dMS),
+	}
+	limit := 500
+	if rangeKey == "10d" {
+		limit = 1000
+	}
+	entries := a.activity.Recent(limit, now-window)
 	writeJSON(w, 200, map[string]any{
-		"sessions":            sessions,
-		"providersConfigured": len(a.cfg.Providers) > 0,
-		"shell":               "go-milestone1",
+		"range": rangeKey, "since": now - window, "counts": counts,
+		"entries": entries, "truncated": len(entries) < counts[rangeKey],
 	})
+}
+
+func (a *App) diskCacheStats() (bytesTotal int64, count int) {
+	_ = filepath.WalkDir(a.cacheDir, func(_ string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if info, ierr := d.Info(); ierr == nil {
+			bytesTotal += info.Size()
+			count++
+		}
+		return nil
+	})
+	return bytesTotal, count
+}
+
+func (a *App) handleStats(w http.ResponseWriter, r *http.Request) {
+	a.MaybeSnapshot(false)
+	now := time.Now()
+	live := a.liveSessionsSorted()
+	liveHashes := map[string]bool{}
+	sessionsOut := []map[string]any{}
+	streamsOut := []map[string]any{}
+	for _, s := range live {
+		liveHashes[s.Hash] = true
+		sessionsOut = append(sessionsOut, sessionInfo(s, true))
+		streamsOut = append(streamsOut, map[string]any{
+			"id": s.Hash, "nzbHash": s.Hash, "filename": s.Filename, "size": s.Size,
+			"start": s.StartedAtMs, "bytesServed": s.Served.Load(), "bytesPerSec": 0, "openedAt": s.StartedAtMs,
+		})
+	}
+	if a.store != nil {
+		for _, rec := range a.store.RecentSessions(30) {
+			if liveHashes[rec.Hash] {
+				continue
+			}
+			sessionsOut = append(sessionsOut, map[string]any{
+				"hash": rec.Hash, "filename": rec.Filename, "size": rec.Size,
+				"cachedLayout": rec.CachedLayout,
+				"url":          "/stream/" + rec.Hash + "/" + url.PathEscape(rec.Filename),
+				"live":         false,
+			})
+		}
+	}
+	providersOut := []map[string]any{}
+	for _, p := range a.cfg.Providers {
+		row := map[string]any{
+			"providerId": p.ID, "name": providerDisplayName(p), "isBackup": p.IsBackup,
+			"segmentsFetched": int64(0), "bytesDownloaded": int64(0), "missingSegments": int64(0),
+			"undecodableSegments": int64(0), "connectionErrors": int64(0),
+			"avgLatencyMs": 0.0, "p95LatencyMs": 0.0, "successRate": 1.0,
+			"bytesPerSec": 0, "inFlight": 0,
+		}
+		a.mu.Lock()
+		if agg := a.provAggs[p.ID]; agg != nil {
+			row["segmentsFetched"] = agg.segmentsFetched
+			row["bytesDownloaded"] = agg.bytesDownloaded
+			row["missingSegments"] = agg.missingSegments
+			row["undecodableSegments"] = agg.undecodableSegments
+			row["connectionErrors"] = agg.connectionErrors
+			if agg.latencySamples > 0 {
+				row["avgLatencyMs"] = agg.latencyTotalMs / float64(agg.latencySamples)
+			}
+		}
+		a.mu.Unlock()
+		providersOut = append(providersOut, row)
+	}
+	snap := a.counters.snapshot()
+	hitRate := 0.0
+	if q := snap.CacheHits + snap.CacheMisses; q > 0 {
+		hitRate = float64(snap.CacheHits) / float64(q)
+	}
+	diskBytes, diskCount := a.diskCacheStats()
+	bandwidth := BandwidthSummary{Day: dayKey(now), MonthStart: dayKey(time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location()))}
+	if a.store != nil {
+		bandwidth = a.store.Bandwidth(now)
+	}
+	writeJSON(w, 200, map[string]any{
+		"tiles": map[string]any{
+			"activeStreams": len(live), "currentBytesPerSec": 0, "peakBytesPerSec": 0,
+			"articlesLastMinute": 0, "errorsLastMinute": 0, "bytesLastMinute": 0,
+		},
+		"streams":   streamsOut,
+		"providers": providersOut,
+		"sessions":  sessionsOut,
+		"cache": map[string]any{
+			"hits": snap.CacheHits, "misses": snap.CacheMisses, "hitRate": hitRate,
+			"arenaHits": 0, "diskHits": 0, "memBytes": 0, "memCount": 0,
+			"diskBytes": diskBytes, "diskCount": diskCount,
+		},
+		"pool": map[string]any{
+			"providerCount": len(a.cfg.Providers), "globalDownloadsInUse": 0,
+			"globalDownloadMax": 0, "globalDownloadsOnWire": 0, "globalDownloadsWaiting": 0,
+		},
+		"totals": map[string]any{
+			"bytesDownloaded": snap.BytesDownloaded, "bytesServed": snap.BytesServed,
+			"streamsOpened": snap.StreamsOpened, "articles": snap.Articles, "errors": snap.Errors,
+			"startedAt": a.startedAtMs,
+		},
+		"bandwidth":           bandwidth,
+		"system":              a.sampler.Stats(),
+		"version":             a.sampler.Version(),
+		"recentLogs":          a.activity.Recent(10, 0),
+		"providersConfigured": len(a.cfg.Providers) > 0,
+	})
+}
+
+func providerDisplayName(p Provider) string {
+	if p.Name != "" {
+		return p.Name
+	}
+	if p.Host != "" {
+		return p.Host
+	}
+	return p.ID
 }

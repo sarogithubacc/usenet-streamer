@@ -81,12 +81,25 @@ func run() error {
 		}
 	}()
 	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				app.MaybeSnapshot(true)
+			}
+		}
+	}()
+	go func() {
 		<-ctx.Done()
 		app.DropAllSessions()
 		engine.Stop()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
+		app.Close()
 	}()
 
 	fmt.Fprintf(os.Stderr, "[info] shell: go shell listening port=%d\n", port)

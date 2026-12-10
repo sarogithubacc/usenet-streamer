@@ -62,6 +62,17 @@ jobs:
       - name: No-provider dashboard test
         run: node test/no-provider.mjs
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache-dependency-path: go/go.sum
+
+      - name: Go shell tests
+        working-directory: go
+        env:
+          CGO_ENABLED: '1'
+        run: go test ./...
+
   image:
     runs-on: ubuntu-latest
     timeout-minutes: 30

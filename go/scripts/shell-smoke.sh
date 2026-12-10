@@ -25,7 +25,7 @@ if [ ! -x /work/nuvio-usenet ]; then
 fi
 
 go build -o /work/mockserver ./cmd/mockserver || exit 1
-go build -o /work/go-shell ./cmd/server || exit 1
+CGO_ENABLED=1 go build -o /work/go-shell ./cmd/server || exit 1
 
 /work/mockserver -out /work/smoke.json > /work/mockserver.log 2>&1 &
 MOCKPID=$!
@@ -62,6 +62,24 @@ print("full_len", len(data), "expected", meta["size"], "sha_ok", sha_ok, "range_
 sys.exit(0 if (sha_ok and range_ok and len(data) == meta["size"]) else 1)
 PY
 STATUS=$?
+python3 - <<'PY'
+import json, urllib.request
+base = "http://127.0.0.1:8792"
+def get(p):
+    with urllib.request.urlopen(base + p, timeout=10) as r:
+        return json.load(r)
+stats = get("/api/stats?key=shellsmokekey")
+assert stats["providersConfigured"] is True
+assert any(s["filename"].endswith(".mkv") for s in stats["sessions"]), stats["sessions"]
+assert stats["totals"]["streamsOpened"] >= 1, stats["totals"]
+assert stats["totals"]["bytesServed"] > 0, stats["totals"]
+assert stats["system"]["cpu"]["cores"] >= 1 and "bandwidth" in stats
+act = get("/api/activity?range=24h&key=shellsmokekey")
+assert any("nuvio engine" in e["msg"] for e in act["entries"]), act["entries"][:3]
+print("stats/activity checks ok; totals =", stats["totals"])
+PY
+S2=$?
+if [ $S2 -ne 0 ]; then STATUS=$S2; fi
 echo "--- go-shell.log:"; cat /work/go-shell.log
 kill $SHELLPID $MOCKPID 2>/dev/null || true
 exit $STATUS
