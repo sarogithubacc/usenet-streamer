@@ -337,7 +337,7 @@ func hostPort(host string, port int) string {
 // any error or aborted budget yields "unknown" (kept), and aborted verdicts
 // are not persisted.
 func (a *App) runPrecheck(ctx context.Context, nzbURL string) string {
-	buf, err := a.fetcher.Fetch(nzbURL)
+	buf, err := a.fetcher.FetchCtx(ctx, nzbURL)
 	if err != nil {
 		return "unknown"
 	}

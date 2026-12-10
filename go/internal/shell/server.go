@@ -514,6 +514,7 @@ func (a *App) handlePlay(w http.ResponseWriter, r *http.Request, u *url.URL) {
 		if errors.As(err, &he) {
 			status = he.status
 		}
+		logLine("warn", "play failed", "err", scrubURL(err.Error()), "host", hostOf(cand))
 		writeJSON(w, status, map[string]any{"error": scrubURL(err.Error())})
 		return
 	}
@@ -535,8 +536,9 @@ func (a *App) addNZB(ctx context.Context, nzbURL string, sel playSelection) (*Se
 	} else {
 		a.counters.cacheMisses.Add(1)
 	}
-	buf, err := a.fetcher.Fetch(nzbURL)
+	buf, err := a.fetcher.FetchCtx(ctx, nzbURL)
 	if err != nil {
+		a.activity.Record("error", "nzb", fmt.Sprintf("NZB download failed · %s after %s · %s", scrubURL(err.Error()), elapsedSec(started), hostOf(nzbURL)))
 		return nil, err
 	}
 	if !wasCached {

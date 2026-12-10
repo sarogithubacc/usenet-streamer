@@ -96,6 +96,12 @@ type NZBFetcher struct {
 	mem      map[string][]byte
 	order    []string
 	inflight map[string]chan fetchResult
+	negative map[string]negativeEntry
+}
+
+type negativeEntry struct {
+	until time.Time
+	err   string
 }
 
 type fetchResult struct {
@@ -111,6 +117,7 @@ func NewNZBFetcher(cacheDir string) *NZBFetcher {
 		client:   &http.Client{},
 		mem:      map[string][]byte{},
 		inflight: map[string]chan fetchResult{},
+		negative: map[string]negativeEntry{},
 	}
 }
 
@@ -159,70 +166,144 @@ func (f *NZBFetcher) Cached(url string, allowStale bool) []byte { return f.cache
 
 // Fetch returns the NZB bytes for url, using caches and retries like TS.
 func (f *NZBFetcher) Fetch(url string) ([]byte, error) {
+	return f.FetchCtx(context.Background(), url)
+}
+
+// FetchCtx is Fetch bounded by ctx for the caller: the underlying
+// single-flight fetch keeps running in the background (and still populates
+// the cache), but a caller whose budget expires returns ctx.Err() promptly
+// instead of stalling on indexer retries. A recent 429 is negative-cached:
+// repeat calls fail fast until the cooldown expires instead of hammering a
+// rate-limited indexer.
+func (f *NZBFetcher) FetchCtx(ctx context.Context, url string) ([]byte, error) {
 	if buf := f.cached(url, false); buf != nil {
 		return buf, nil
 	}
 	f.mu.Lock()
+	if neg, ok := f.negative[url]; ok {
+		if time.Now().Before(neg.until) {
+			f.mu.Unlock()
+			return nil, fmt.Errorf("%s", neg.err)
+		}
+		delete(f.negative, url)
+	}
 	if ch, ok := f.inflight[url]; ok {
 		f.mu.Unlock()
-		r := <-ch
-		return r.body, r.err
+		select {
+		case r := <-ch:
+			return r.body, r.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	ch := make(chan fetchResult, 1)
 	f.inflight[url] = ch
 	f.mu.Unlock()
 
-	body, err := f.fetchWithRetries(url)
+	go func() {
+		body, err := f.fetchWithRetries(context.Background(), url)
+		f.mu.Lock()
+		delete(f.inflight, url)
+		f.mu.Unlock()
+		ch <- fetchResult{body, err}
+	}()
 
-	f.mu.Lock()
-	delete(f.inflight, url)
-	f.mu.Unlock()
-	ch <- fetchResult{body, err}
-	return body, err
+	select {
+	case r := <-ch:
+		return r.body, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
-func (f *NZBFetcher) fetchWithRetries(url string) ([]byte, error) {
+func (f *NZBFetcher) noteNegative(url string, d time.Duration, msg string) {
+	if d <= 0 {
+		d = 10 * time.Minute
+	}
+	if d > 24*time.Hour {
+		d = 24 * time.Hour
+	}
+	f.mu.Lock()
+	f.negative[url] = negativeEntry{until: time.Now().Add(d), err: msg}
+	f.mu.Unlock()
+}
+
+func retryAfterDur(resp *http.Response) time.Duration {
+	ra := resp.Header.Get("Retry-After")
+	if ra == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(ra); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+func (f *NZBFetcher) fetchWithRetries(ctx context.Context, url string) ([]byte, error) {
 	var lastErr error
 	var lastStatus int
 	for attempt := 0; attempt < 4; attempt++ {
-		req, err := http.NewRequest(http.MethodGet, url, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
 			return nil, fmt.Errorf("NZB fetch failed: invalid URL")
 		}
 		req.Header.Set("User-Agent", "usenet-streamer/0.1")
 		req.Header.Set("Accept", "application/x-nzb, application/xml, text/xml, */*")
-		ctx, cancel := context.WithTimeout(req.Context(), 30*time.Second)
-		req = req.WithContext(ctx)
-		resp, err := f.client.Do(req)
+		reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		resp, err := f.client.Do(req.WithContext(reqCtx))
 		cancel()
 		if err == nil {
 			body, rerr := io.ReadAll(resp.Body)
+			status := resp.StatusCode
+			ra := retryAfterDur(resp)
 			resp.Body.Close()
-			if rerr == nil && resp.StatusCode == http.StatusOK {
+			if rerr == nil && status == http.StatusOK {
 				f.remember(url, body)
+				f.mu.Lock()
+				delete(f.negative, url)
+				f.mu.Unlock()
 				_ = os.MkdirAll(filepath.Dir(f.diskPath(url)), 0o755)
 				_ = os.WriteFile(f.diskPath(url), body, 0o644)
 				return body, nil
 			}
-			lastStatus = resp.StatusCode
-			if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500) && attempt < 3 {
+			lastStatus = status
+			// Long indexer lockouts (429 with a far-future Retry-After) are
+			// not retryable within any useful window: stop now and negative-
+			// cache so listings/plays fail fast instead of storming retries.
+			if status == http.StatusTooManyRequests && ra > 30*time.Second {
+				msg := "NZB fetch failed: 429 (indexer rate limit, try again shortly)"
+				f.noteNegative(url, ra, msg)
+				break
+			}
+			if (status == http.StatusTooManyRequests || status >= 500) && attempt < 3 {
 				wait := time.Second << attempt
-				if ra := resp.Header.Get("Retry-After"); ra != "" {
-					if secs, perr := strconv.Atoi(ra); perr == nil && secs > 0 {
-						wait = time.Duration(secs) * time.Second
-						if wait > 10*time.Second {
-							wait = 10 * time.Second
-						}
+				if ra > 0 {
+					wait = ra
+					if wait > 10*time.Second {
+						wait = 10 * time.Second
 					}
 				}
-				time.Sleep(wait)
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(wait):
+				}
 				continue
 			}
 			break
 		}
 		lastErr = err
 		if attempt < 3 {
-			time.Sleep(time.Second << attempt)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(time.Second << attempt):
+			}
 		}
 	}
 	if stale := f.cached(url, true); stale != nil {
@@ -230,7 +311,9 @@ func (f *NZBFetcher) fetchWithRetries(url string) ([]byte, error) {
 	}
 	if lastStatus != 0 {
 		if lastStatus == http.StatusTooManyRequests {
-			return nil, fmt.Errorf("NZB fetch failed: 429 (indexer rate limit, try again shortly)")
+			msg := "NZB fetch failed: 429 (indexer rate limit, try again shortly)"
+			f.noteNegative(url, 10*time.Minute, msg)
+			return nil, fmt.Errorf("%s", msg)
 		}
 		return nil, fmt.Errorf("NZB fetch failed: HTTP %d", lastStatus)
 	}
