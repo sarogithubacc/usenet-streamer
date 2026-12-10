@@ -2,7 +2,9 @@
 # Smoke test for the Go shell (cmd/server): build the pinned Nuvio engine,
 # serve a deterministic payload via cmd/mockserver (mock NNTP + NZB HTTP),
 # then drive the Go shell's /play -> /stream/<hash>/... proxy and verify the
-# full body (SHA-256) and a Range slice byte-exactly.
+# full body (SHA-256) and a Range slice byte-exactly. Also exercises the
+# Stremio stream route against mock Cinemeta/indexer servers (including a
+# dead candidate the listing pre-check must filter) and /api/stats.
 #
 # Run inside golang:1.27 with this repo's go/ mounted at /src and a writable
 # scratch dir at /work:
@@ -13,7 +15,7 @@ set -u
 PINNED_ENGINE=b10299213fa8d9c04bd54c1c7db3250b98ea6d39
 cd /src || exit 1
 mkdir -p /work
-rm -f /work/smoke.json /work/full.bin /work/out.bin /work/play.headers
+rm -f /work/smoke.json /work/full.bin /work/out.bin /work/play.headers /work/streams.json
 rm -rf /work/shell-data
 
 if [ ! -x /work/nuvio-usenet ]; then
@@ -35,8 +37,71 @@ NZBURL=$(python3 -c 'import json;print(json.load(open("/work/smoke.json"))["nzbU
 NNTPPORT=${NNTPADDR##*:}
 echo "mockserver nntp=$NNTPADDR nzb=$NZBURL"
 
+# Mock Cinemeta (18081) + mock indexer (18082). The indexer reads the live
+# NZB URL/size from smoke.json per request and also offers a dead release
+# whose segments the mock NNTP does not have (precheck must filter it).
+cat > /work/mockmeta.py <<'PY'
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import urlparse
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def do_GET(self):
+        if self.path.startswith("/meta/"):
+            body = b'{"meta":{"name":"Show","year":"2024"}}'
+            self.send_response(200); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        else:
+            self.send_response(404); self.end_headers()
+
+HTTPServer(("127.0.0.1", 18081), H).serve_forever()
+PY
+cat > /work/mockindexer.py <<'PY'
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import urlparse
+
+def dead_nzb():
+    segs = "".join(f'<segment bytes="200000" number="{i+1}">dead{i+1}@test</segment>' for i in range(8))
+    return ('<?xml version="1.0" encoding="UTF-8"?>'
+            '<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="a@b" date="1700000000" '
+            'subject="Dead.mkv"><groups><group>alt.binaries.test</group></groups><segments>'
+            + segs + '</segments></file></nzb>').encode()
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def do_GET(self):
+        u = urlparse(self.path)
+        if u.path == "/dead.nzb":
+            body = dead_nzb()
+            self.send_response(200); self.send_header("Content-Type", "application/x-nzb")
+            self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            return
+        meta = json.load(open("/work/smoke.json"))
+        r = ('<?xml version="1.0" encoding="UTF-8"?>'
+             '<rss version="2.0" xmlns:newznab="http://www.newznab.com/schema/2010/feed/"><channel>'
+             '<item><title>Show.2024.1080p.WEB-DL</title><pubDate>Wed, 04 Dec 2024 00:00:00 +0000</pubDate>'
+             f'<enclosure url="{meta["nzbUrl"]}" length="{meta["size"]}" type="application/x-nzb"/></item>'
+             '<item><title>Show.2024.720p.WEB-DL</title><pubDate>Wed, 04 Dec 2024 00:00:00 +0000</pubDate>'
+             '<enclosure url="http://127.0.0.1:18082/dead.nzb" length="1600000" type="application/x-nzb"/></item>'
+             '</channel></rss>').encode()
+        self.send_response(200); self.send_header("Content-Type", "application/rss+xml")
+        self.send_header("Content-Length", str(len(r))); self.end_headers(); self.wfile.write(r)
+
+HTTPServer(("127.0.0.1", 18082), H).serve_forever()
+PY
+python3 /work/mockmeta.py > /work/mockmeta.log 2>&1 &
+METAPID=$!
+python3 /work/mockindexer.py > /work/mockindexer.log 2>&1 &
+IDXPID=$!
+sleep 0.5
+
 mkdir -p /work/shell-data
-DATA_DIR=/work/shell-data PORT=8792 KEY=shellsmokekey \
+printf '%s' '{"key":"shellsmokekey","providers":[],"indexers":[{"id":"mock","name":"MockIdx","url":"http://127.0.0.1:18082","apiKey":"testkey"}],"settings":{"maxSizeGB":0,"maxResults":20}}' > /work/shell-data/config.json
+DATA_DIR=/work/shell-data PORT=8792 KEY=shellsmokekey CINEMETA_URL=http://127.0.0.1:18081 \
 NNTP_HOST=127.0.0.1 NNTP_PORT=$NNTPPORT NNTP_TLS=0 NNTP_USER=u NNTP_PASS=p NNTP_CONNS=2 \
 NUVIO_ENGINE_BIN=/work/nuvio-usenet \
 /work/go-shell > /work/go-shell.log 2>&1 &
@@ -63,10 +128,10 @@ sys.exit(0 if (sha_ok and range_ok and len(data) == meta["size"]) else 1)
 PY
 STATUS=$?
 python3 - <<'PY'
-import json, urllib.request
+import json, urllib.request, base64
 base = "http://127.0.0.1:8792"
 def get(p):
-    with urllib.request.urlopen(base + p, timeout=10) as r:
+    with urllib.request.urlopen(base + p, timeout=20) as r:
         return json.load(r)
 stats = get("/api/stats?key=shellsmokekey")
 assert stats["providersConfigured"] is True
@@ -76,10 +141,18 @@ assert stats["totals"]["bytesServed"] > 0, stats["totals"]
 assert stats["system"]["cpu"]["cores"] >= 1 and "bandwidth" in stats
 act = get("/api/activity?range=24h&key=shellsmokekey")
 assert any("nuvio engine" in e["msg"] for e in act["entries"]), act["entries"][:3]
-print("stats/activity checks ok; totals =", stats["totals"])
+doc = get("/stream/movie/tt1234567.json?key=shellsmokekey")
+streams = doc["streams"]
+assert len(streams) == 1, streams
+assert "1080p" in streams[0]["title"], streams[0]
+token = streams[0]["url"].split("n=", 1)[1]
+payload = json.loads(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)))
+meta = json.load(open("/work/smoke.json"))
+assert payload["u"] == [meta["nzbUrl"]], payload
+print("stats/activity/stream-route checks ok; totals =", stats["totals"], "; streams =", len(streams))
 PY
 S2=$?
 if [ $S2 -ne 0 ]; then STATUS=$S2; fi
 echo "--- go-shell.log:"; cat /work/go-shell.log
-kill $SHELLPID $MOCKPID 2>/dev/null || true
+kill $SHELLPID $MOCKPID $METAPID $IDXPID 2>/dev/null || true
 exit $STATUS

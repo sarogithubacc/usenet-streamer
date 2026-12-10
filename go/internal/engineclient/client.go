@@ -313,15 +313,25 @@ func (c *Client) request(ctx context.Context, method, path string, body any) (in
 	return resp.StatusCode, text, err
 }
 
+// Selection mirrors the engine session selection (series episodes).
+type Selection struct {
+	Season  int `json:"season,omitempty"`
+	Episode int `json:"episode,omitempty"`
+}
+
 // OpenSession opens a streaming session for an NZB URL.
-func (c *Client) OpenSession(ctx context.Context, nzbURL string, servers []string, cfg OpenConfig) (*Opened, error) {
+func (c *Client) OpenSession(ctx context.Context, nzbURL string, servers []string, cfg OpenConfig, selection *Selection) (*Opened, error) {
 	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
-	status, text, err := c.request(ctx, http.MethodPost, "/sessions", map[string]any{
+	body := map[string]any{
 		"nzbUrl":  nzbURL,
 		"servers": servers,
 		"config":  cfg,
-	})
+	}
+	if selection != nil && (selection.Season > 0 || selection.Episode > 0) {
+		body["selection"] = selection
+	}
+	status, text, err := c.request(ctx, http.MethodPost, "/sessions", body)
 	if err != nil {
 		return nil, err
 	}

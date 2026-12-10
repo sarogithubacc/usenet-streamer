@@ -7,6 +7,7 @@ package nntp
 import (
 	"bufio"
 	"bytes"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -28,10 +29,31 @@ type Client struct {
 // Dial connects to addr ("host:port"), reads the greeting, and authenticates
 // when user is non-empty.
 func Dial(addr, user, pass string, timeout time.Duration) (*Client, error) {
+	return dial(addr, user, pass, timeout, nil)
+}
+
+// DialTLS is Dial over implicit TLS (port 563 providers). A nil cfg uses
+// system roots with the dial host as ServerName.
+func DialTLS(addr, user, pass string, timeout time.Duration, cfg *tls.Config) (*Client, error) {
+	if cfg == nil {
+		host, _, _ := net.SplitHostPort(addr)
+		cfg = &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
+	}
+	return dial(addr, user, pass, timeout, cfg)
+}
+
+func dial(addr, user, pass string, timeout time.Duration, tlsCfg *tls.Config) (*Client, error) {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	conn, err := net.DialTimeout("tcp", addr, timeout)
+	var conn net.Conn
+	var err error
+	if tlsCfg != nil {
+		d := &net.Dialer{Timeout: timeout}
+		conn, err = tls.DialWithDialer(d, "tcp", addr, tlsCfg)
+	} else {
+		conn, err = net.DialTimeout("tcp", addr, timeout)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -96,6 +118,22 @@ func (c *Client) command(line string) (string, error) {
 		return "", err
 	}
 	return c.readLine()
+}
+
+// Stat reports whether an article exists (223 present, 430/423 absent).
+func (c *Client) Stat(messageID string) (bool, error) {
+	resp, err := c.command("STAT <" + messageID + ">")
+	if err != nil {
+		return false, err
+	}
+	switch code := statusCode(resp); code {
+	case 223:
+		return true, nil
+	case 430, 423:
+		return false, nil
+	default:
+		return false, fmt.Errorf("nntp: STAT failed: %s", strings.TrimSpace(resp))
+	}
 }
 
 // Body fetches one article by message-id (without <>). The returned bytes are

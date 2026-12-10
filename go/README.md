@@ -116,16 +116,31 @@ formats in the same DATA_DIR:
   `/api/sessions`; counters track proxy-served bytes live and fold engine
   per-provider reports (articles/bytes/errors) in at session close
 - engine client (`internal/engineclient`) mirroring `src/nuvio-engine.ts`
+- indexer search (`searchAllDetailed` with per-indexer errors and
+  title+size dedupe, Newznab XML incl. enclosure/attr sizes, caps probe)
+  and `findStreams` (Cinemeta lookup, tvsearch/movie-by-imdb with
+  title-query fallbacks, `resOf` scoring)
+- Stremio `/stream/:type/:id.json`: size filter, resolution sort,
+  blocklist filtering, play tokens carrying up to 5 fallbacks plus series
+  season/episode selection (passed to the engine session open)
+- listing pre-check: order-preserving 8-segment sample, STAT fan-out over
+  all providers (plain + TLS NNTP), conservative dead rule (>=3 definitive
+  answers, full sample absent), verdict store with TS TTLs (ok 6h / dead
+  12h / unknown 10m), inline checks for the first `PRECHECK_SYNC`
+  uncached candidates under `PRECHECK_BUDGET_MS`, background pump for the
+  rest (bounded, de-duplicated)
 
 Verified: `go test ./...` (config, hash vector, blocklist, provider URL
-escaping, stats round-trip/persistence, activity scrub/seed, sampler) and
-`scripts/shell-smoke.sh` (mock NNTP -> Go shell -> engine, full + Range
-byte-exact, stats/activity assertions).
+escaping, stats round-trip/persistence, activity scrub/seed, sampler,
+indexer XML/dedupe/caps, Cinemeta flow, precheck verdict rules, verdict
+store, play-token selection) and `scripts/shell-smoke.sh` (mock NNTP ->
+Go shell -> engine, full + Range byte-exact, stats/activity assertions,
+stream route with a dead candidate filtered by the pre-check).
 
 Not yet (TS shell remains production until these land):
-indexer search/merge and the Stremio `/stream/:type/:id.json` route,
-listing pre-check (STAT sample), provider/indexer settings CRUD, series
-selection mapping, and Docker packaging of the Go shell binary. The Go
+provider/indexer settings CRUD (`/api/config`, `/api/save`, provider
+test), dashboard `/api/search`, and Docker packaging of the Go shell
+binary. The Go
 shell has no TS-engine fallback: engine open failures abort the play
 request (422 candidates still fail over via the blocklist).
 

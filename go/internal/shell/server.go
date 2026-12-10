@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -96,6 +97,16 @@ type App struct {
 	activity *ActivityLog
 	sampler  *SystemSampler
 	counters liveCounters
+	verdicts *VerdictStore
+
+	preOn         bool
+	preSync       int
+	preBudget     time.Duration
+	preBackground int
+	preMu         sync.Mutex
+	preQueue      []string
+	preInflight   map[string]chan struct{}
+	preRunning    int
 
 	startedAtMs  int64
 	snapMu       sync.Mutex
@@ -110,6 +121,7 @@ type App struct {
 
 var (
 	streamPathRe  = regexp.MustCompile(`^/stream/([0-9a-f]+)/`)
+	streamRouteRe = regexp.MustCompile(`^/stream/(movie|series)/([^/]+)\.json$`)
 	internalNZBRe = regexp.MustCompile(`^/internal/nzb/([0-9a-f]+)\.nzb$`)
 	manifestJSON  = map[string]any{
 		"id": "community.mystreamer", "version": "0.1.0", "name": "Usenet Streaming",
@@ -144,8 +156,14 @@ func NewApp(cfg *Config, dataDir, cacheDir string, engine *engineclient.Client) 
 		fetcher: NewNZBFetcher(cacheDir), blocked: NewBlocklist(cacheDir),
 		engine: engine, httpPort: port, uiDir: resolveUIDir(),
 		store: store, activity: NewActivityLog(store), sampler: NewSystemSampler(),
-		startedAtMs: time.Now().UnixMilli(),
-		sessions:    map[string]*Session{}, nzbURLs: map[string]string{}, inflight: map[string]*openCall{},
+		verdicts:      NewVerdictStore(cacheDir),
+		preOn:         os.Getenv("PRECHECK") != "0",
+		preSync:       envIntRange("PRECHECK_SYNC", 2, 0, 8),
+		preBudget:     time.Duration(envIntRange("PRECHECK_BUDGET_MS", 1500, 200, 10000)) * time.Millisecond,
+		preBackground: envIntRange("PRECHECK_BACKGROUND", 8, 0, 16),
+		preInflight:   map[string]chan struct{}{},
+		startedAtMs:   time.Now().UnixMilli(),
+		sessions:      map[string]*Session{}, nzbURLs: map[string]string{}, inflight: map[string]*openCall{},
 		provAggs: map[string]*providerAgg{},
 	}
 }
@@ -290,6 +308,9 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case p == "/manifest.json":
 		writeJSON(w, 200, manifestJSON)
+	case streamRouteRe.MatchString(p):
+		m := streamRouteRe.FindStringSubmatch(p)
+		a.handleFindStreams(w, r, m[1], m[2])
 	case p == "/play":
 		a.handlePlay(w, r, u)
 	case streamPathRe.MatchString(p):
@@ -304,6 +325,8 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"cleared": a.activity.Clear()})
 	case p == "/api/stats":
 		a.handleStats(w, r)
+	case p == "/api/blocked" && r.Method == http.MethodPost:
+		writeJSON(w, 200, map[string]any{"cleared": a.blocked.Clear(), "prechecks": a.verdicts.Clear()})
 	case strings.HasPrefix(p, "/api/"):
 		writeJSON(w, 501, map[string]any{"error": "not implemented in go shell yet (milestone 3)"})
 	default:
@@ -374,7 +397,14 @@ func (a *App) serveInternalNZB(w http.ResponseWriter, r *http.Request, u *url.UR
 	}
 }
 
-func playCandidates(u *url.URL) []string {
+// playSelection carries series season/episode from the stream route through
+// the play token to the engine session open.
+type playSelection struct {
+	Season  int
+	Episode int
+}
+
+func playCandidates(u *url.URL) ([]string, playSelection) {
 	out := []string{}
 	seen := map[string]bool{}
 	add := func(s string) {
@@ -383,10 +413,13 @@ func playCandidates(u *url.URL) []string {
 			out = append(out, s)
 		}
 	}
+	sel := playSelection{}
 	if n := u.Query().Get("n"); n != "" {
 		if raw, err := decodePlayToken(n); err == nil {
 			var parsed struct {
 				U []string `json:"u"`
+				S int      `json:"s"`
+				E int      `json:"e"`
 			}
 			if json.Unmarshal(raw, &parsed) == nil && len(parsed.U) > 0 {
 				for _, x := range parsed.U {
@@ -395,6 +428,7 @@ func playCandidates(u *url.URL) []string {
 						add(x)
 					}
 				}
+				sel = playSelection{Season: parsed.S, Episode: parsed.E}
 			} else {
 				var s string
 				if json.Unmarshal(raw, &s) == nil {
@@ -406,7 +440,21 @@ func playCandidates(u *url.URL) []string {
 		}
 	}
 	add(u.Query().Get("nzb"))
-	return out
+	return out, sel
+}
+
+// encodePlayToken mirrors TS playToken ({u:[...]} base64url), plus optional
+// series selection fields the Go shell understands.
+func encodePlayToken(urls []string, sel playSelection) string {
+	payload := map[string]any{"u": urls}
+	if sel.Season > 0 {
+		payload["s"] = sel.Season
+	}
+	if sel.Episode > 0 {
+		payload["e"] = sel.Episode
+	}
+	raw, _ := json.Marshal(payload)
+	return base64.RawURLEncoding.EncodeToString(raw)
 }
 
 func decodePlayToken(n string) ([]byte, error) {
@@ -421,7 +469,7 @@ func decodePlayToken(n string) ([]byte, error) {
 }
 
 func (a *App) handlePlay(w http.ResponseWriter, r *http.Request, u *url.URL) {
-	candidates := playCandidates(u)
+	candidates, sel := playCandidates(u)
 	if len(candidates) == 0 {
 		writeJSON(w, 400, map[string]any{"error": "Missing NZB link"})
 		return
@@ -431,7 +479,7 @@ func (a *App) handlePlay(w http.ResponseWriter, r *http.Request, u *url.URL) {
 		if a.blocked.IsBlocked(cand) {
 			continue
 		}
-		s, err := a.addNZB(r.Context(), cand)
+		s, err := a.addNZB(r.Context(), cand, sel)
 		if err == nil {
 			loc := "/" + a.cfg.Key + "/stream/" + s.Hash + "/" + url.PathEscape(s.Filename)
 			w.Header().Set("Location", loc)
@@ -464,7 +512,7 @@ func (a *App) handlePlay(w http.ResponseWriter, r *http.Request, u *url.URL) {
 	writeJSON(w, 422, map[string]any{"error": "All matching releases are blocklisted as unplayable"})
 }
 
-func (a *App) addNZB(ctx context.Context, nzbURL string) (*Session, error) {
+func (a *App) addNZB(ctx context.Context, nzbURL string, sel playSelection) (*Session, error) {
 	started := time.Now()
 	if !strings.HasPrefix(strings.ToLower(nzbURL), "http://") && !strings.HasPrefix(strings.ToLower(nzbURL), "https://") {
 		return nil, &httpError{400, "NZB link must start with http:// or https://"}
@@ -508,7 +556,7 @@ func (a *App) addNZB(ctx context.Context, nzbURL string) (*Session, error) {
 	a.inflight[hash] = call
 	a.mu.Unlock()
 
-	sess, oerr := a.openNew(ctx, nzbURL, hash, started)
+	sess, oerr := a.openNew(ctx, nzbURL, hash, started, sel)
 
 	a.mu.Lock()
 	call.sess = sess
@@ -519,7 +567,7 @@ func (a *App) addNZB(ctx context.Context, nzbURL string) (*Session, error) {
 	return sess, oerr
 }
 
-func (a *App) openNew(ctx context.Context, nzbURL, hash string, started time.Time) (*Session, error) {
+func (a *App) openNew(ctx context.Context, nzbURL, hash string, started time.Time, sel playSelection) (*Session, error) {
 	if a.engine == nil {
 		return nil, fmt.Errorf("engine unavailable")
 	}
@@ -552,10 +600,14 @@ func (a *App) openNew(ctx context.Context, nzbURL, hash string, started time.Tim
 		servers[i] = p.URL()
 	}
 	internalURL := fmt.Sprintf("http://127.0.0.1:%d/internal/nzb/%s.nzb?token=%s", a.httpPort, hash, a.engine.ControlToken())
+	var selection *engineclient.Selection
+	if sel.Season > 0 || sel.Episode > 0 {
+		selection = &engineclient.Selection{Season: sel.Season, Episode: sel.Episode}
+	}
 	opened, err := a.engine.OpenSession(ctx, internalURL, servers, engineclient.OpenConfig{
 		Profile: "throughput", MaxConnections: total, FastNZBFetch: true, CacheNZB: true,
 		AllowPrivateNetwork: true, HoleFilling: true, MaxMissingArticles: 50, MaxConsecutiveMissing: 4,
-	})
+	}, selection)
 	if err != nil {
 		return nil, err
 	}
@@ -938,4 +990,134 @@ func providerDisplayName(p Provider) string {
 		return p.Host
 	}
 	return p.ID
+}
+
+// originURL mirrors TS origin(): BASE_URL env, else forwarded proto/host.
+func originURL(r *http.Request) string {
+	if v := strings.TrimRight(os.Getenv("BASE_URL"), "/"); v != "" {
+		return v
+	}
+	proto := "http"
+	if v := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]); v != "" {
+		proto = v
+	}
+	host := r.Header.Get("X-Forwarded-Host")
+	if host == "" {
+		host = r.Host
+	}
+	return proto + "://" + host
+}
+
+// handleFindStreams is the Stremio /stream/:type/:id.json route: Cinemeta +
+// indexer search, size filter, resolution sort, blocklist + precheck
+// filtering, then play-token URLs with nearby fallbacks (and series
+// selection) embedded.
+func (a *App) handleFindStreams(w http.ResponseWriter, r *http.Request, streamType, rawID string) {
+	id, err := url.PathUnescape(rawID)
+	if err != nil {
+		id = rawID
+	}
+	started := time.Now()
+	hits, ferr := FindStreams(r.Context(), a.cfg.Indexers, streamType, id)
+	if ferr != nil {
+		a.activity.Record("error", "search", fmt.Sprintf("Lookup failed after %s · %s · %s", elapsedSec(started), id, scrubURL(ferr.Error())))
+		writeJSON(w, 500, map[string]any{"error": scrubURL(ferr.Error())})
+		return
+	}
+	maxSize := int64(a.cfg.Settings.MaxSizeGB * float64(1<<30))
+	filtered := make([]Hit, 0, len(hits))
+	for _, h := range hits {
+		if maxSize > 0 && h.Size > maxSize {
+			continue
+		}
+		filtered = append(filtered, h)
+	}
+	sort.SliceStable(filtered, func(i, j int) bool {
+		ri, rj := ResOf(filtered[i].Title), ResOf(filtered[j].Title)
+		if ri != rj {
+			return ri > rj
+		}
+		return filtered[i].Size > filtered[j].Size
+	})
+	if a.cfg.Settings.MaxResults > 0 && len(filtered) > a.cfg.Settings.MaxResults {
+		filtered = filtered[:a.cfg.Settings.MaxResults]
+	}
+	visible := make([]Hit, 0, len(filtered))
+	for _, h := range filtered {
+		if !a.blocked.IsBlocked(h.NZB) {
+			visible = append(visible, h)
+		}
+	}
+	blockedCount := len(filtered) - len(visible)
+	urls := make([]string, len(visible))
+	for i, h := range visible {
+		urls[i] = h.NZB
+	}
+	dead := a.precheckListing(r.Context(), urls)
+	offered := make([]Hit, 0, len(visible))
+	for _, h := range visible {
+		if !dead[h.NZB] {
+			offered = append(offered, h)
+		}
+	}
+	deadCount := len(visible) - len(offered)
+	kind := "Movie"
+	if streamType == "series" {
+		kind = "Series"
+	}
+	streamsWord := "streams"
+	if len(offered) == 1 {
+		streamsWord = "stream"
+	}
+	msg := fmt.Sprintf("%s %s · %d %s in %s", kind, id, len(offered), streamsWord, elapsedSec(started))
+	if blockedCount > 0 {
+		msg += fmt.Sprintf(" · %d blocked", blockedCount)
+	}
+	if deadCount > 0 {
+		msg += fmt.Sprintf(" · %d dead", deadCount)
+	}
+	level := "info"
+	if len(offered) == 0 {
+		level = "warn"
+	}
+	a.activity.Record(level, "search", msg)
+
+	// Series selection from the id carries into the play token.
+	sel := playSelection{}
+	if streamType == "series" {
+		parts := strings.Split(id, ":")
+		if len(parts) > 1 {
+			sel.Season, _ = strconv.Atoi(parts[1])
+		}
+		if len(parts) > 2 {
+			sel.Episode, _ = strconv.Atoi(parts[2])
+		}
+	}
+	base := originURL(r)
+	streams := make([]map[string]any, 0, len(offered))
+	for i, h := range offered {
+		res := ResOf(h.Title)
+		end := i + 5
+		if end > len(offered) {
+			end = len(offered)
+		}
+		candidates := make([]string, 0, end-i)
+		for _, x := range offered[i:end] {
+			candidates = append(candidates, x.NZB)
+		}
+		name := "Usenet Streaming"
+		if res > 0 {
+			name += fmt.Sprintf("\n%dp", res)
+		}
+		streams = append(streams, map[string]any{
+			"name":  name,
+			"title": fmt.Sprintf("%s\n%.2f GB  %s", h.Title, float64(h.Size)/float64(1<<30), h.Indexer),
+			"url":   fmt.Sprintf("%s/%s/play?n=%s", base, a.cfg.Key, encodePlayToken(candidates, sel)),
+			"behaviorHints": map[string]any{
+				"notWebReady": true,
+				"bingeGroup":  fmt.Sprintf("mystreamer-%d", res),
+			},
+		})
+	}
+	writeJSON(w, 200, map[string]any{"streams": streams})
 }
