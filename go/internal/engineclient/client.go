@@ -341,9 +341,24 @@ func (c *Client) OpenSession(ctx context.Context, nzbURL string, servers []strin
 	if selection != nil && (selection.Season > 0 || selection.Episode > 0) {
 		body["selection"] = selection
 	}
-	status, text, err := c.request(ctx, http.MethodPost, "/sessions", body)
-	if err != nil {
-		return nil, err
+	var status int
+	var text []byte
+	var err error
+	// The engine rejects concurrent opens with 409; retry briefly in case
+	// an open from elsewhere is still in flight (the shell also serializes).
+	for attempt := 0; ; attempt++ {
+		status, text, err = c.request(ctx, http.MethodPost, "/sessions", body)
+		if err != nil {
+			return nil, err
+		}
+		if status != 409 || attempt >= 5 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Duration(500<<attempt) * time.Millisecond):
+		}
 	}
 	if status < 200 || status >= 300 {
 		return nil, &OpenError{Status: status, Msg: scrub(strings.TrimSpace(string(text)))}

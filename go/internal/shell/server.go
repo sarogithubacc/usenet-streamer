@@ -124,6 +124,11 @@ type App struct {
 
 	blockCache *BlockCache
 
+	// openMu serializes engine session opens: the engine rejects concurrent
+	// opens with 409 "playback session busy", so queue shell-side instead
+	// of failing the second play.
+	openMu sync.Mutex
+
 	// internalToken authenticates the loopback NZB route. It is derived
 	// stably from the access key so the internal URL (and therefore the
 	// engine NZB-cache key) is identical across restarts.
@@ -658,10 +663,12 @@ func (a *App) openNew(ctx context.Context, nzbURL, hash string, started time.Tim
 	if sel.Season > 0 || sel.Episode > 0 {
 		selection = &engineclient.Selection{Season: sel.Season, Episode: sel.Episode}
 	}
+	a.openMu.Lock()
 	opened, err := a.engine.OpenSession(ctx, internalURL, servers, engineclient.OpenConfig{
 		Profile: "throughput", MaxConnections: total, FastMKVStartup: true, FastNZBFetch: true, CacheNZB: true,
 		AllowPrivateNetwork: true, HoleFilling: true, MaxMissingArticles: 50, MaxConsecutiveMissing: 4,
 	}, selection, hash)
+	a.openMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
