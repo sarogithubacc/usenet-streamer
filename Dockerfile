@@ -25,7 +25,7 @@ WORKDIR /app
 ENV DATA_DIR=/data PORT=8787
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
   && rm -rf /var/lib/apt/lists/* \
-  && groupadd --system app && useradd --system --gid app --home-dir /app app
+  && groupadd -g 1000 app && useradd -u 1000 -g app -d /app -s /usr/sbin/nologin app
 COPY --from=enginebuild /nuvio-usenet /usr/local/bin/nuvio-usenet
 COPY --from=shellbuild /usenet-go /usr/local/bin/usenet-go
 COPY --from=uibuild /ui/dist ./ui-dist
@@ -34,5 +34,5 @@ USER app
 VOLUME /data
 EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s \
-  CMD curl -fs http://127.0.0.1:$${PORT:-8787}/healthz || exit 1
+  CMD curl -fs http://127.0.0.1:${PORT:-8787}/healthz || exit 1
 CMD ["/usr/local/bin/usenet-go"]
