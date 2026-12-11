@@ -158,6 +158,8 @@ with urllib.request.urlopen(req, timeout=10) as r:
 assert tres["ok"] is True and tres["message"] == "Connected", tres
 hits = get("/api/search?q=show&key=shellsmokekey")
 assert any("1080p" in h["title"] for h in hits), hits
+diag = get("/api/search?q=show&key=shellsmokekey&diag=1")
+assert any(o["indexer"] == "MockIdx" and o["status"] == "ok" for o in diag["outcomes"]), diag
 doc = get("/stream/movie/tt1234567.json?key=shellsmokekey")
 streams = doc["streams"]
 assert len(streams) == 1, streams

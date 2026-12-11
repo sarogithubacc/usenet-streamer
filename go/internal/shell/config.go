@@ -36,11 +36,20 @@ type Indexer struct {
 	Name   string `json:"name"`
 	URL    string `json:"url"`
 	APIKey string `json:"apiKey"`
+	// Optional advanced settings (zero values fall back to Settings/defaults).
+	TimeoutMs int   `json:"timeoutMs,omitempty"`
+	Priority  *int  `json:"priority,omitempty"`
+	Enabled   *bool `json:"enabled,omitempty"`
 }
 
 type Settings struct {
 	MaxSizeGB  float64 `json:"maxSizeGB"`
 	MaxResults int     `json:"maxResults"`
+	// Advanced search tuning (0 = built-in defaults, see LoadConfig).
+	SearchTimeoutMs       int     `json:"searchTimeoutMs,omitempty"`
+	IndexerTimeoutMs      int     `json:"indexerTimeoutMs,omitempty"`
+	MaxPerIndexer         int     `json:"maxPerIndexer,omitempty"`
+	DedupSizeTolerancePct float64 `json:"dedupSizeTolerancePct,omitempty"`
 }
 
 type Config struct {
@@ -61,6 +70,16 @@ func LoadConfig(dataDir string) (*Config, error) {
 	}
 	if cfg.Settings.MaxResults == 0 {
 		cfg.Settings.MaxResults = 20
+	}
+	// Advanced search defaults (0 in an existing config means unset).
+	if cfg.Settings.SearchTimeoutMs == 0 {
+		cfg.Settings.SearchTimeoutMs = 25000
+	}
+	if cfg.Settings.IndexerTimeoutMs == 0 {
+		cfg.Settings.IndexerTimeoutMs = 20000
+	}
+	if cfg.Settings.DedupSizeTolerancePct == 0 {
+		cfg.Settings.DedupSizeTolerancePct = 1.0
 	}
 	if cfg.Providers == nil {
 		cfg.Providers = []Provider{}

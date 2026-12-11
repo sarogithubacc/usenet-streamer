@@ -33,11 +33,20 @@ func TestSearchAllDedupe(t *testing.T) {
 	if len(hits) != 2 {
 		t.Fatalf("hits=%d, want 2 after title+size dedupe: %+v", len(hits), hits)
 	}
-	if hits[0].Size != 2_000_000_000 || hits[0].Indexer != "IdxA" {
-		t.Fatalf("first hit = %+v", hits[0])
+	var big, small *Hit
+	for i := range hits {
+		if hits[i].Size == 2_000_000_000 {
+			big = &hits[i]
+		}
+		if hits[i].Size == 900_000_000 {
+			small = &hits[i]
+		}
 	}
-	if hits[1].Size != 900_000_000 || hits[1].NZB != "http://idx.example/dl/3" {
-		t.Fatalf("attr-size hit = %+v", hits[1])
+	if big == nil || big.Indexer != "IdxA" || len(big.Variants) != 3 {
+		t.Fatalf("2160p merged hit = %+v", big)
+	}
+	if small == nil || small.NZB != "http://idx.example/dl/3" {
+		t.Fatalf("attr-size hit = %+v", small)
 	}
 	ok, err := TestIndexer(context.Background(), ix[0])
 	if err != nil || ok != "Connected" {

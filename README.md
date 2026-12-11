@@ -63,6 +63,16 @@ provider when none is configured), `CINEMETA_URL`, `BASE_URL`,
 `BLOCK_CACHE_MB` (default 2048), `NUVIO_ENGINE_BIN`, `NUVIO_ENGINE_MEMORY_MIB`,
 `PUBLIC_DIR_REACT`.
 
+Advanced search tuning lives in `config.json` and is backward compatible
+(all optional, zero values use defaults): per-indexer `timeoutMs`,
+`priority`, `enabled`; settings `searchTimeoutMs` (global budget),
+`indexerTimeoutMs`, `maxPerIndexer` (display cap per indexer; stream route
+auto-balances when unset), and `dedupSizeTolerancePct` (smart-dedupe size
+tolerance, default 1%). Duplicate releases are merged into one canonical
+result (deterministic winner by indexer priority/completeness/age) with
+alternate download sources retained as variants for play-time failover;
+`GET /api/search?diag=1` returns per-indexer outcomes alongside hits.
+
 ## Test
 
     cd go && CGO_ENABLED=1 go test ./...

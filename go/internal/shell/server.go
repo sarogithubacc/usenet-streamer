@@ -17,7 +17,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1329,7 +1328,11 @@ func (a *App) handleFindStreams(w http.ResponseWriter, r *http.Request, streamTy
 		id = rawID
 	}
 	started := time.Now()
-	hits, ferr := FindStreams(r.Context(), a.cfg.Indexers, streamType, id)
+	earlyExit := 0
+	if a.cfg.Settings.MaxResults > 0 {
+		earlyExit = 2 * a.cfg.Settings.MaxResults
+	}
+	hits, outcomes, ferr := FindStreamsOpts(r.Context(), a.cfg.Indexers, streamType, id, a.searchOpts(earlyExit))
 	if ferr != nil {
 		a.activity.Record("error", "search", fmt.Sprintf("Lookup failed after %s · %s · %s", elapsedSec(started), id, scrubURL(ferr.Error())))
 		writeJSON(w, 500, map[string]any{"error": scrubURL(ferr.Error())})
@@ -1343,13 +1346,7 @@ func (a *App) handleFindStreams(w http.ResponseWriter, r *http.Request, streamTy
 		}
 		filtered = append(filtered, h)
 	}
-	sort.SliceStable(filtered, func(i, j int) bool {
-		ri, rj := ResOf(filtered[i].Title), ResOf(filtered[j].Title)
-		if ri != rj {
-			return ri > rj
-		}
-		return filtered[i].Size > filtered[j].Size
-	})
+	filtered = rankHits(filtered, "")
 	visible := make([]Hit, 0, len(filtered))
 	for _, h := range filtered {
 		if !a.blocked.IsBlocked(h.NZB) {
@@ -1371,11 +1368,10 @@ func (a *App) handleFindStreams(w http.ResponseWriter, r *http.Request, streamTy
 	deadCount := len(visible) - len(offeredAll)
 	// Slice AFTER blocked/dead filtering: slicing before it (the TS order)
 	// lets a few giant files from one indexer crowd out every other
-	// indexer's playable results when maxResults is small.
-	offered := offeredAll
-	if a.cfg.Settings.MaxResults > 0 && len(offered) > a.cfg.Settings.MaxResults {
-		offered = offered[:a.cfg.Settings.MaxResults]
-	}
+	// indexer's playable results when maxResults is small. Selection is
+	// balanced per indexer (auto cap when MaxPerIndexer is unset) with a
+	// rank-order fill pass so the list is always full.
+	offered := selectBalanced(offeredAll, a.cfg.Settings.MaxResults, a.cfg.Settings.MaxPerIndexer)
 	kind := "Movie"
 	if streamType == "series" {
 		kind = "Series"
@@ -1391,7 +1387,22 @@ func (a *App) handleFindStreams(w http.ResponseWriter, r *http.Request, streamTy
 	if deadCount > 0 {
 		msg += fmt.Sprintf(" · %d dead", deadCount)
 	}
+	var issues []string
+	for _, o := range outcomes {
+		if o.Status == "error" || o.Status == "timeout" || o.Status == "cut_off" {
+			issues = append(issues, fmt.Sprintf("%s(%s)", o.Indexer, o.Status))
+		}
+	}
+	if len(issues) > 0 {
+		if len(issues) > 3 {
+			issues = issues[:3]
+		}
+		msg += fmt.Sprintf(" · indexer issues: %s", strings.Join(issues, ", "))
+	}
 	level := "info"
+	if len(issues) > 0 {
+		level = "warn"
+	}
 	if len(offered) == 0 {
 		level = "warn"
 	}
@@ -1417,21 +1428,30 @@ func (a *App) handleFindStreams(w http.ResponseWriter, r *http.Request, streamTy
 	streams := make([]map[string]any, 0, len(offered))
 	for i, h := range offered {
 		res := ResOf(h.Title)
-		end := i + 5
-		if end > len(offered) {
-			end = len(offered)
+		// Token candidates: this release's primary NZB, then its merged
+		// alternate sources (failover for the same release), then the
+		// next offered releases — up to 5 URLs total.
+		candidates := []string{h.NZB}
+		for _, v := range h.Variants {
+			if len(candidates) >= 5 {
+				break
+			}
+			candidates = append(candidates, v.URL)
 		}
-		candidates := make([]string, 0, end-i)
-		for _, x := range offered[i:end] {
-			candidates = append(candidates, x.NZB)
+		for j := i + 1; j < len(offered) && len(candidates) < 5; j++ {
+			candidates = append(candidates, offered[j].NZB)
 		}
 		name := "Usenet Streaming"
 		if res > 0 {
 			name += fmt.Sprintf("\n%dp", res)
 		}
+		titleLine := fmt.Sprintf("%s\n%.2f GB  %s", h.Title, float64(h.Size)/float64(1<<30), h.Indexer)
+		if len(h.Variants) > 0 {
+			titleLine += fmt.Sprintf(" (+%d alt)", len(h.Variants))
+		}
 		streams = append(streams, map[string]any{
 			"name":  name,
-			"title": fmt.Sprintf("%s\n%.2f GB  %s", h.Title, float64(h.Size)/float64(1<<30), h.Indexer),
+			"title": titleLine,
 			"url":   fmt.Sprintf("%s/%s/play?n=%s", base, a.cfg.Key, encodePlayToken(candidates, sel, h.Title)),
 			"behaviorHints": map[string]any{
 				"notWebReady": true,

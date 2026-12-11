@@ -41,15 +41,29 @@ func publicConfig(cfg *Config, addon string) map[string]any {
 	}
 	indexers := make([]map[string]any, 0, len(cfg.Indexers))
 	for _, ix := range cfg.Indexers {
-		indexers = append(indexers, map[string]any{
+		m := map[string]any{
 			"id": ix.ID, "name": ix.Name, "url": ix.URL, "hasKey": ix.APIKey != "",
-		})
+		}
+		if ix.TimeoutMs > 0 {
+			m["timeoutMs"] = ix.TimeoutMs
+		}
+		if ix.Priority != nil {
+			m["priority"] = *ix.Priority
+		}
+		if ix.Enabled != nil {
+			m["enabled"] = *ix.Enabled
+		}
+		indexers = append(indexers, m)
 	}
 	return map[string]any{
 		"providers": providers,
 		"indexers":  indexers,
-		"settings":  map[string]any{"maxSizeGB": cfg.Settings.MaxSizeGB, "maxResults": cfg.Settings.MaxResults},
-		"addon":     addon,
+		"settings": map[string]any{
+			"maxSizeGB": cfg.Settings.MaxSizeGB, "maxResults": cfg.Settings.MaxResults,
+			"searchTimeoutMs": cfg.Settings.SearchTimeoutMs, "indexerTimeoutMs": cfg.Settings.IndexerTimeoutMs,
+			"maxPerIndexer": cfg.Settings.MaxPerIndexer, "dedupSizeTolerancePct": cfg.Settings.DedupSizeTolerancePct,
+		},
+		"addon": addon,
 	}
 }
 
@@ -141,7 +155,21 @@ func (a *App) handleSave(w http.ResponseWriter, r *http.Request) {
 		if maxSizeGB < 0 {
 			maxSizeGB = 0
 		}
-		a.cfg.Settings = Settings{MaxSizeGB: maxSizeGB, MaxResults: maxResults}
+		a.cfg.Settings.MaxSizeGB = maxSizeGB
+		a.cfg.Settings.MaxResults = maxResults
+		// Advanced fields: override only when present in the payload.
+		if v := itemNum(item, "searchTimeoutMs"); v > 0 {
+			a.cfg.Settings.SearchTimeoutMs = int(v)
+		}
+		if v := itemNum(item, "indexerTimeoutMs"); v > 0 {
+			a.cfg.Settings.IndexerTimeoutMs = int(v)
+		}
+		if _, ok := item["maxPerIndexer"]; ok {
+			a.cfg.Settings.MaxPerIndexer = int(itemNum(item, "maxPerIndexer"))
+		}
+		if v := itemNum(item, "dedupSizeTolerancePct"); v > 0 {
+			a.cfg.Settings.DedupSizeTolerancePct = v
+		}
 	case "provider":
 		id := itemString(item, "id")
 		var old *Provider
@@ -222,6 +250,23 @@ func (a *App) handleSave(w http.ResponseWriter, r *http.Request) {
 			apiKey = old.APIKey
 		}
 		v := Indexer{ID: id, Name: name, URL: strings.TrimSpace(rawURL), APIKey: apiKey}
+		if old != nil {
+			// Preserve advanced fields unless the payload overrides them.
+			v.TimeoutMs = old.TimeoutMs
+			v.Priority = old.Priority
+			v.Enabled = old.Enabled
+		}
+		if tv := itemNum(item, "timeoutMs"); tv > 0 {
+			v.TimeoutMs = int(tv)
+		}
+		if _, ok := item["priority"]; ok {
+			p := int(itemNum(item, "priority"))
+			v.Priority = &p
+		}
+		if _, ok := item["enabled"]; ok {
+			en := itemBool(item, "enabled")
+			v.Enabled = &en
+		}
 		verb := "Added"
 		if old != nil {
 			*old = v
@@ -430,7 +475,11 @@ func (a *App) handleSearch(w http.ResponseWriter, r *http.Request) {
 		q = string(runes[:80])
 	}
 	started := time.Now()
-	hits, errs := SearchAllDetailed(r.Context(), a.cfg.Indexers, map[string]string{"t": "search", "q": q})
+	hits, outcomes, errs := SearchAllDetailedOpts(r.Context(), a.cfg.Indexers, map[string]string{"t": "search", "q": q}, a.searchOpts(0))
+	hits = rankHits(hits, q)
+	if a.cfg.Settings.MaxPerIndexer > 0 {
+		hits = selectBalanced(hits, 0, a.cfg.Settings.MaxPerIndexer)
+	}
 	secs := elapsedSec(started)
 	shown := q
 	if shown == "" {
@@ -455,7 +504,21 @@ func (a *App) handleSearch(w http.ResponseWriter, r *http.Request) {
 		msg += fmt.Sprintf(" · %d indexer %s", len(errs), plural)
 		level = "warn"
 	}
+	var cutOff []string
+	for _, o := range outcomes {
+		if o.Status == "cut_off" {
+			cutOff = append(cutOff, o.Indexer)
+		}
+	}
+	if len(cutOff) > 0 {
+		msg += fmt.Sprintf(" · cut off: %s", strings.Join(cutOff, ", "))
+		level = "warn"
+	}
 	a.activity.Record(level, "search", msg)
+	if r.URL.Query().Get("diag") == "1" {
+		writeJSON(w, 200, map[string]any{"hits": hits, "outcomes": outcomes, "errors": errs})
+		return
+	}
 	writeJSON(w, 200, hits)
 }
 

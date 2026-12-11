@@ -119,6 +119,15 @@ This implements, compatibly with the TS state formats in the same DATA_DIR:
   title+size dedupe, Newznab XML incl. enclosure/attr sizes, caps probe)
   and `findStreams` (Cinemeta lookup, tvsearch/movie-by-imdb with
   title-query fallbacks, `resOf` scoring)
+- multi-indexer aggregation: normalized result schema (GUID/NZBID/infohash,
+  grabs, publish date, parsed resolution/codec/group/season/episode,
+  fetch latency), parallel fetch with per-indexer/global timeouts, early
+  exit and per-indexer outcomes (ok/empty/error/timeout/cut_off/disabled),
+  deterministic merge/dedupe (trustworthy GUID, then normalized title +
+  release attributes + size tolerance; losers kept as failover variants
+  and offered first in play tokens), ranked ordering with deterministic
+  tie-breakers, and balanced display (per-indexer cap + fill pass;
+  stream route auto-balances across indexers present)
 - Stremio `/stream/:type/:id.json`: size filter, resolution sort,
   blocklist filtering, play tokens carrying up to 5 fallbacks plus series
   season/episode selection (passed to the engine session open)
