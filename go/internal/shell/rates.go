@@ -38,6 +38,7 @@ type rateSample struct {
 type sessRateSample struct {
 	served int64
 	at     int64
+	bps    float64
 }
 
 // pollDiagnostics returns per-provider live totals aggregated over live
@@ -119,9 +120,18 @@ func (a *App) rateTick() {
 
 	a.rateMu.Lock()
 	if n := len(a.rateSamples); n > 0 {
-		prev := a.rateSamples[n-1]
-		if dt := now - prev.at; dt > 0 {
-			bps := (snap.BytesServed - prev.served) * 1000 / dt
+		// Smooth over ~5s: find the newest sample at least 4s old and
+		// average since then (1s deltas quantize badly with 4MiB blocks).
+		base := a.rateSamples[0]
+		for _, sm := range a.rateSamples {
+			if sm.at <= now-4000 {
+				base = sm
+			} else {
+				break
+			}
+		}
+		if dt := now - base.at; dt > 0 && base.at != now {
+			bps := (snap.BytesServed - base.served) * 1000 / dt
 			if bps < 0 {
 				bps = 0
 			}
@@ -144,14 +154,17 @@ func (a *App) rateTick() {
 	for _, s := range live {
 		seen[s.Hash] = true
 		served := s.Served.Load()
+		bps := 0.0
 		if prev, ok := a.sessRateLast[s.Hash]; ok && now > prev.at {
-			bps := float64(served-prev.served) * 1000 / float64(now-prev.at)
-			if bps < 0 {
-				bps = 0
+			inst := float64(served-prev.served) * 1000 / float64(now-prev.at)
+			if inst < 0 {
+				inst = 0
 			}
+			// EMA so 4MiB-block quantization does not read as on/off.
+			bps = 0.7*prev.bps + 0.3*inst
 			s.rateBits.Store(int64(math.Float64bits(bps)))
 		}
-		a.sessRateLast[s.Hash] = sessRateSample{served: served, at: now}
+		a.sessRateLast[s.Hash] = sessRateSample{served: served, at: now, bps: bps}
 	}
 	for h := range a.sessRateLast {
 		if !seen[h] {

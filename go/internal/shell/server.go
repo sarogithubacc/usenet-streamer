@@ -129,6 +129,12 @@ type App struct {
 	// of failing the second play.
 	openMu sync.Mutex
 
+	// userOpens counts in-flight user-initiated opens; background prewarm
+	// waits for it to reach zero and aborts if a user play arrives.
+	userOpens   atomic.Int64
+	prewarmMu   sync.Mutex
+	prewarmURLs map[string]bool
+
 	// internalToken authenticates the loopback NZB route. It is derived
 	// stably from the access key so the internal URL (and therefore the
 	// engine NZB-cache key) is identical across restarts.
@@ -203,6 +209,7 @@ func NewApp(cfg *Config, dataDir, cacheDir string, engine *engineclient.Client) 
 		internalToken: hex.EncodeToString(tokenSum[:]),
 		diagCache:     map[string]diagEntry{},
 		sessRateLast:  map[string]sessRateSample{},
+		prewarmURLs:   map[string]bool{},
 		stopCh:        make(chan struct{}),
 	}
 	go app.rateLoop()
@@ -615,7 +622,9 @@ func (a *App) addNZB(ctx context.Context, nzbURL string, sel playSelection) (*Se
 	a.inflight[hash] = call
 	a.mu.Unlock()
 
-	sess, oerr := a.openNew(ctx, nzbURL, hash, started, sel)
+	a.userOpens.Add(1)
+	sess, oerr := a.openNew(ctx, nzbURL, hash, started, sel, true)
+	a.userOpens.Add(-1)
 
 	a.mu.Lock()
 	call.sess = sess
@@ -626,9 +635,20 @@ func (a *App) addNZB(ctx context.Context, nzbURL string, sel playSelection) (*Se
 	return sess, oerr
 }
 
-func (a *App) openNew(ctx context.Context, nzbURL, hash string, started time.Time, sel playSelection) (*Session, error) {
+func (a *App) openNew(ctx context.Context, nzbURL, hash string, started time.Time, sel playSelection, userInitiated bool) (*Session, error) {
 	if a.engine == nil {
 		return nil, fmt.Errorf("engine unavailable")
+	}
+	if !userInitiated {
+		// Prewarm only while idle: wait for user opens to drain, and abort
+		// the engine open if a user play arrives while it is in flight.
+		for a.userOpens.Load() > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
 	}
 	a.mu.Lock()
 	a.nzbURLs[hash] = nzbURL
@@ -664,10 +684,37 @@ func (a *App) openNew(ctx context.Context, nzbURL, hash string, started time.Tim
 		selection = &engineclient.Selection{Season: sel.Season, Episode: sel.Episode}
 	}
 	a.openMu.Lock()
-	opened, err := a.engine.OpenSession(ctx, internalURL, servers, engineclient.OpenConfig{
+	openCtx := ctx
+	var cancel context.CancelFunc
+	var watchDone chan struct{}
+	if !userInitiated {
+		openCtx, cancel = context.WithCancel(ctx)
+		watchDone = make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			t := time.NewTicker(100 * time.Millisecond)
+			defer t.Stop()
+			for {
+				select {
+				case <-openCtx.Done():
+					return
+				case <-t.C:
+					if a.userOpens.Load() > 0 {
+						cancel()
+						return
+					}
+				}
+			}
+		}()
+	}
+	opened, err := a.engine.OpenSession(openCtx, internalURL, servers, engineclient.OpenConfig{
 		Profile: "throughput", MaxConnections: total, FastMKVStartup: true, FastNZBFetch: true, CacheNZB: true,
 		AllowPrivateNetwork: true, HoleFilling: true, MaxMissingArticles: 50, MaxConsecutiveMissing: 4,
 	}, selection, hash)
+	if cancel != nil {
+		cancel()
+		<-watchDone
+	}
 	a.openMu.Unlock()
 	if err != nil {
 		return nil, err
@@ -685,7 +732,7 @@ func (a *App) openNew(ctx context.Context, nzbURL, hash string, started time.Tim
 	a.mu.Unlock()
 	a.counters.streamsOpened.Add(1)
 	a.rememberSession(s)
-	logLine("info", "nuvio engine session opened", "hash", hash, "file", s.Filename, "size", s.Size, "nzbCache", opened.CacheLookup)
+	logLine("info", "nuvio engine session opened", "hash", hash, "file", s.Filename, "size", s.Size, "nzbCache", opened.CacheLookup, "prewarm", !userInitiated)
 	a.activity.RecordActivity("play", fmt.Sprintf("Stream started in %s · %q · %s · nuvio engine", elapsedSec(started), s.Filename, fmtSize(s.Size)))
 	return s, nil
 }
@@ -1346,6 +1393,11 @@ func (a *App) handleFindStreams(w http.ResponseWriter, r *http.Request, streamTy
 		}
 	}
 	base := originURL(r)
+	if len(offered) > 0 {
+		// Background-open the top candidate so a click reuses a live
+		// session. Idle-only: yields/aborts when a user play arrives.
+		a.schedulePrewarm(offered[0].NZB, sel)
+	}
 	streams := make([]map[string]any, 0, len(offered))
 	for i, h := range offered {
 		res := ResOf(h.Title)

@@ -101,6 +101,12 @@ func (bc *BlockCache) evictLocked(keep string) {
 	if bc.curBytes <= bc.maxBytes {
 		return
 	}
+	// Evict in batches down to 90% of budget so a full cache does not
+	// re-list and re-sort the whole directory on every block put.
+	target := bc.maxBytes * 9 / 10
+	if target >= bc.maxBytes {
+		target = bc.maxBytes
+	}
 	entries, err := os.ReadDir(bc.dir)
 	if err != nil {
 		return
@@ -127,7 +133,7 @@ func (bc *BlockCache) evictLocked(keep string) {
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].mod.Before(files[j].mod) })
 	for _, f := range files {
-		if bc.curBytes <= bc.maxBytes {
+		if bc.curBytes <= target {
 			break
 		}
 		if os.Remove(f.path) == nil {
