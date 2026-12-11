@@ -19,59 +19,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
-
-      # yencode is a native addon; the e2e needs a 7-Zip binary.
-      - name: Install system deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential python3
-          sudo apt-get install -y 7zip || sudo apt-get install -y p7zip-full
-
-      # Keep the native yEnc build portable, matching the production image.
-      - name: Install backend deps
-        run: |
-          npm ci --ignore-scripts
-          sed -i 's/"enable_native_tuning%": 1/"enable_native_tuning%": 0/' node_modules/yencode/binding.gyp
-          npm rebuild yencode
-
-      - name: Type-check backend
-        run: npm run check
-
-      - name: Build backend
-        run: npm run build
-
-      - name: Install + build UI
-        working-directory: ui
-        run: |
-          npm ci --no-audit --no-fund
-          npm run build
-
-      - name: End-to-end streamer test
-        run: node test/e2e.mjs
-
-      - name: NNTP stall timer test
-        run: node test/nntp-stall.mjs
-
-      - name: Daily rollup accuracy test
-        run: node test/stats-store.mjs
-
-      - name: No-provider dashboard test
-        run: node test/no-provider.mjs
-
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27'
           cache-dependency-path: go/go.sum
 
-      - name: Go shell tests
+      - name: Go tests
         working-directory: go
         env:
           CGO_ENABLED: '1'
         run: go test ./...
+
+      - name: Go shell smoke test
+        run: |
+          mkdir -p /tmp/nuvio-smoke
+          docker run --rm -v ${{ github.workspace }}/go:/src -v /tmp/nuvio-smoke:/work -w /src \
+            golang:1.27-bookworm bash /src/scripts/shell-smoke.sh
 
   image:
     runs-on: ubuntu-latest
@@ -83,8 +46,14 @@ jobs:
       - name: Build production image
         run: docker build -t usenet-streamer:ci .
 
-      - name: Nuvio engine smoke test (inside image)
-        run: docker run --rm -v ${{ github.workspace }}/test:/app/test:ro -w /app --entrypoint node usenet-streamer:ci test/nuvio-engine.mjs
-
-      - name: Go shell smoke test (inside image)
-        run: docker run --rm -v ${{ github.workspace }}/test:/app/test:ro -w /app --entrypoint node usenet-streamer:ci test/go-shell.mjs
+      - name: Smoke run production image
+        run: |
+          docker run -d --name goshell -e DATA_DIR=/tmp/d -e PORT=8787 -e KEY=smoke usenet-streamer:ci
+          ok=""
+          for i in $(seq 1 30); do
+            if docker exec goshell curl -fs http://127.0.0.1:8787/healthz >/dev/null 2>&1; then ok=1; break; fi
+            sleep 1
+          done
+          docker logs goshell || true
+          docker rm -f goshell || true
+          test -n "$ok"

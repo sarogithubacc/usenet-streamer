@@ -229,7 +229,7 @@ func procRSS() int64 {
 // in cwd when present, like TS).
 func (s *SystemSampler) Version() VersionInfo {
 	s.versionOnce.Do(func() {
-		app := "0.0.0"
+		app := "1.0.0"
 		for _, p := range []string{"package.json", "/app/package.json"} {
 			raw, err := os.ReadFile(p)
 			if err != nil {

@@ -9,7 +9,7 @@ import (
 // candidate so a subsequent click reuses it (session exists -> instant
 // redirect, engine pool already dialed, layout already probed). It yields
 // to user-initiated opens (see openNew) and is de-duplicated per NZB URL.
-func (a *App) schedulePrewarm(nzbURL string, sel playSelection) {
+func (a *App) schedulePrewarm(nzbURL string, sel playSelection, title string) {
 	if a.engine == nil || nzbURL == "" || len(a.cfg.Providers) == 0 {
 		return
 	}
@@ -52,7 +52,7 @@ func (a *App) schedulePrewarm(nzbURL string, sel playSelection) {
 		if exists {
 			return
 		}
-		if _, err := a.openNew(context.Background(), nzbURL, hash, time.Now(), sel, false); err != nil {
+		if _, err := a.openNew(context.Background(), nzbURL, hash, time.Now(), sel, title, false); err != nil {
 			logLine("debug", "prewarm failed", "err", scrubURL(err.Error()))
 		}
 	}()

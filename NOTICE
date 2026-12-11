@@ -1,4 +1,13 @@
-Files under src/usenet/, src/utils/disk-backed-cache.ts are extracted from AIOStreams
-(https://github.com/Viren070/AIOStreams, AGPL-3.0). This project is therefore a derivative
-work under AGPL-3.0: fine for private use; if you let other people use a running copy over
-a network, you must offer them the corresponding source.
+This project is implemented in Go (`go/`). The streaming engine under
+`third_party/nuvio-usenet-engine/` is vendored from
+https://github.com/NuvioMedia/nuvio-usenet-engine and is licensed under
+GPL-3.0; its full provenance, component licenses, and notices are preserved
+in `third_party/nuvio-usenet-engine/NOTICE.md`, `LICENSE`, and `licenses/`.
+See `third_party/README.md` for the pinned commit.
+
+The Go shell and support code in `go/` are this project's own code, written
+for this application (with semantics mirrored from the former TypeScript
+implementation, which remains available in git history before the Go
+cutover on this branch). Preserve the vendored engine's notices when
+redistributing, and offer the corresponding source for the GPL-3.0 engine
+as its license requires.

@@ -468,7 +468,7 @@ func pluralSuffix(n int) string {
 
 // handleAdd mirrors GET/POST /api/add?nzb=.
 func (a *App) handleAdd(w http.ResponseWriter, r *http.Request) {
-	s, err := a.addNZB(r.Context(), r.URL.Query().Get("nzb"), playSelection{})
+	s, err := a.addNZB(r.Context(), r.URL.Query().Get("nzb"), playSelection{}, "")
 	if err != nil {
 		status := 500
 		var he *httpError

@@ -97,9 +97,8 @@ Implemented on this branch behind `USE_NUVIO_ENGINE=1` (off by default):
 ## Full Go shell (`cmd/server`, milestone 1)
 
 The end goal is Go for everything: the TS shell is replaced by
-`cmd/server`, which spawns the same Nuvio engine sidecar internally (no
-Node fallback path). Milestone 1 implements, compatibly with the TS state
-formats in the same DATA_DIR:
+`cmd/server`, which spawns the same Nuvio engine sidecar internally.
+This implements, compatibly with the TS state formats in the same DATA_DIR:
 
 - config load/save (`config.json`, env provider seed, key persistence)
 - NZB fetch with the TS retry/cache policy + disk cache layout, NZB parse
@@ -138,10 +137,9 @@ formats in the same DATA_DIR:
   dashboard `GET /api/search` (501 without indexers, 502 when all fail),
   and `GET /api/add`
 - Docker packaging: `shellbuild` stage (Go 1.27 + CGO for SQLite) builds
-  `/usr/local/bin/usenet-go` into the runtime image;
-  `/usr/local/bin/docker-entrypoint.sh` runs the Go shell when
-  `USE_GO_SHELL=1`, else the TS shell (instant rollback via env). Deployed
-  behind the flag for A/B; making it the default waits on soak results.
+  `/usr/local/bin/usenet-go` into a slim Go-only runtime image (no Node);
+  the container entrypoint execs it directly. The former TS shell has been
+  removed from the repo (git history retains it pre-cutover).
 
 Verified: `go test ./...` (config, hash vector, blocklist, provider URL
 escaping, stats round-trip/persistence, activity scrub/seed, sampler,

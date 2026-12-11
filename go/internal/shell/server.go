@@ -29,6 +29,7 @@ import (
 type Session struct {
 	Hash         string
 	Filename     string
+	DisplayTitle string // release title from the listing, when known (cosmetic)
 	Size         int64
 	EngineID     string
 	EnginePath   string
@@ -297,8 +298,17 @@ func (a *App) Close() {
 
 func (a *App) rememberSession(s *Session) {
 	if a.store != nil {
-		a.store.RememberSession(s.Hash, s.Filename, s.Size, false, s.Last.Load())
+		a.store.RememberSession(s.Hash, s.DisplayName(), s.Size, s.CachedLayout, s.Last.Load())
 	}
+}
+
+// DisplayName returns the pretty release title when known, else the raw
+// (possibly obfuscated) inner filename.
+func (s *Session) DisplayName() string {
+	if s.DisplayTitle != "" {
+		return s.DisplayTitle
+	}
+	return s.Filename
 }
 
 func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -468,7 +478,7 @@ type playSelection struct {
 	Episode int
 }
 
-func playCandidates(u *url.URL) ([]string, playSelection) {
+func playCandidates(u *url.URL) ([]string, playSelection, string) {
 	out := []string{}
 	seen := map[string]bool{}
 	add := func(s string) {
@@ -478,12 +488,14 @@ func playCandidates(u *url.URL) ([]string, playSelection) {
 		}
 	}
 	sel := playSelection{}
+	title := ""
 	if n := u.Query().Get("n"); n != "" {
 		if raw, err := decodePlayToken(n); err == nil {
 			var parsed struct {
 				U []string `json:"u"`
 				S int      `json:"s"`
 				E int      `json:"e"`
+				T string   `json:"t"`
 			}
 			if json.Unmarshal(raw, &parsed) == nil && len(parsed.U) > 0 {
 				for _, x := range parsed.U {
@@ -493,6 +505,7 @@ func playCandidates(u *url.URL) ([]string, playSelection) {
 					}
 				}
 				sel = playSelection{Season: parsed.S, Episode: parsed.E}
+				title = parsed.T
 			} else {
 				var s string
 				if json.Unmarshal(raw, &s) == nil {
@@ -504,18 +517,21 @@ func playCandidates(u *url.URL) ([]string, playSelection) {
 		}
 	}
 	add(u.Query().Get("nzb"))
-	return out, sel
+	return out, sel, title
 }
 
 // encodePlayToken mirrors TS playToken ({u:[...]} base64url), plus optional
-// series selection fields the Go shell understands.
-func encodePlayToken(urls []string, sel playSelection) string {
+// series selection and a display title the Go shell understands.
+func encodePlayToken(urls []string, sel playSelection, title string) string {
 	payload := map[string]any{"u": urls}
 	if sel.Season > 0 {
 		payload["s"] = sel.Season
 	}
 	if sel.Episode > 0 {
 		payload["e"] = sel.Episode
+	}
+	if title != "" {
+		payload["t"] = title
 	}
 	raw, _ := json.Marshal(payload)
 	return base64.RawURLEncoding.EncodeToString(raw)
@@ -533,7 +549,7 @@ func decodePlayToken(n string) ([]byte, error) {
 }
 
 func (a *App) handlePlay(w http.ResponseWriter, r *http.Request, u *url.URL) {
-	candidates, sel := playCandidates(u)
+	candidates, sel, title := playCandidates(u)
 	if len(candidates) == 0 {
 		writeJSON(w, 400, map[string]any{"error": "Missing NZB link"})
 		return
@@ -543,7 +559,7 @@ func (a *App) handlePlay(w http.ResponseWriter, r *http.Request, u *url.URL) {
 		if a.blocked.IsBlocked(cand) {
 			continue
 		}
-		s, err := a.addNZB(r.Context(), cand, sel)
+		s, err := a.addNZB(r.Context(), cand, sel, title)
 		if err == nil {
 			loc := "/" + a.cfg.Key + "/stream/" + s.Hash + "/" + url.PathEscape(s.Filename)
 			w.Header().Set("Location", loc)
@@ -577,7 +593,7 @@ func (a *App) handlePlay(w http.ResponseWriter, r *http.Request, u *url.URL) {
 	writeJSON(w, 422, map[string]any{"error": "All matching releases are blocklisted as unplayable"})
 }
 
-func (a *App) addNZB(ctx context.Context, nzbURL string, sel playSelection) (*Session, error) {
+func (a *App) addNZB(ctx context.Context, nzbURL string, sel playSelection, title string) (*Session, error) {
 	started := time.Now()
 	if !strings.HasPrefix(strings.ToLower(nzbURL), "http://") && !strings.HasPrefix(strings.ToLower(nzbURL), "https://") {
 		return nil, &httpError{400, "NZB link must start with http:// or https://"}
@@ -608,7 +624,7 @@ func (a *App) addNZB(ctx context.Context, nzbURL string, sel playSelection) (*Se
 		s.Last.Store(time.Now().UnixMilli())
 		a.mu.Unlock()
 		if time.Now().UnixMilli()-prevLast > 10_000 {
-			a.activity.RecordActivity("play", fmt.Sprintf("Stream resumed in %s · %q · %s", elapsedSec(started), s.Filename, fmtSize(s.Size)))
+			a.activity.RecordActivity("play", fmt.Sprintf("Stream resumed in %s · %q · %s", elapsedSec(started), s.DisplayName(), fmtSize(s.Size)))
 		}
 		a.rememberSession(s)
 		return s, nil
@@ -623,7 +639,7 @@ func (a *App) addNZB(ctx context.Context, nzbURL string, sel playSelection) (*Se
 	a.mu.Unlock()
 
 	a.userOpens.Add(1)
-	sess, oerr := a.openNew(ctx, nzbURL, hash, started, sel, true)
+	sess, oerr := a.openNew(ctx, nzbURL, hash, started, sel, title, true)
 	a.userOpens.Add(-1)
 
 	a.mu.Lock()
@@ -635,7 +651,7 @@ func (a *App) addNZB(ctx context.Context, nzbURL string, sel playSelection) (*Se
 	return sess, oerr
 }
 
-func (a *App) openNew(ctx context.Context, nzbURL, hash string, started time.Time, sel playSelection, userInitiated bool) (*Session, error) {
+func (a *App) openNew(ctx context.Context, nzbURL, hash string, started time.Time, sel playSelection, title string, userInitiated bool) (*Session, error) {
 	if a.engine == nil {
 		return nil, fmt.Errorf("engine unavailable")
 	}
@@ -721,7 +737,7 @@ func (a *App) openNew(ctx context.Context, nzbURL, hash string, started time.Tim
 	}
 	now := time.Now()
 	s := &Session{
-		Hash: hash, Filename: opened.Filename, Size: opened.Size,
+		Hash: hash, Filename: opened.Filename, DisplayTitle: title, Size: opened.Size,
 		EngineID: opened.ID, EnginePath: opened.Path, NZBURL: nzbURL, ProviderIDs: providerIDs,
 		CachedLayout: opened.CacheLookup == "hit",
 		StartedAtMs:  now.UnixMilli(),
@@ -733,7 +749,7 @@ func (a *App) openNew(ctx context.Context, nzbURL, hash string, started time.Tim
 	a.counters.streamsOpened.Add(1)
 	a.rememberSession(s)
 	logLine("info", "nuvio engine session opened", "hash", hash, "file", s.Filename, "size", s.Size, "nzbCache", opened.CacheLookup, "prewarm", !userInitiated)
-	a.activity.RecordActivity("play", fmt.Sprintf("Stream started in %s · %q · %s · nuvio engine", elapsedSec(started), s.Filename, fmtSize(s.Size)))
+	a.activity.RecordActivity("play", fmt.Sprintf("Stream started in %s · %q · %s · nuvio engine", elapsedSec(started), s.DisplayName(), fmtSize(s.Size)))
 	return s, nil
 }
 
@@ -1102,7 +1118,7 @@ func (a *App) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 
 func sessionInfo(s *Session, live bool) map[string]any {
 	return map[string]any{
-		"hash": s.Hash, "filename": s.Filename, "size": s.Size,
+		"hash": s.Hash, "filename": s.DisplayName(), "size": s.Size,
 		"cachedLayout": s.CachedLayout,
 		"url":          "/stream/" + s.Hash + "/" + url.PathEscape(s.Filename),
 		"live":         live,
@@ -1182,7 +1198,7 @@ func (a *App) handleStats(w http.ResponseWriter, r *http.Request) {
 		liveHashes[s.Hash] = true
 		sessionsOut = append(sessionsOut, sessionInfo(s, true))
 		streamsOut = append(streamsOut, map[string]any{
-			"id": s.Hash, "nzbHash": s.Hash, "filename": s.Filename, "size": s.Size,
+			"id": s.Hash, "nzbHash": s.Hash, "filename": s.DisplayName(), "size": s.Size,
 			"start": s.StartedAtMs, "bytesServed": s.Served.Load(), "bytesPerSec": math.Float64frombits(uint64(s.rateBits.Load())), "openedAt": s.StartedAtMs,
 		})
 	}
@@ -1396,7 +1412,7 @@ func (a *App) handleFindStreams(w http.ResponseWriter, r *http.Request, streamTy
 	if len(offered) > 0 {
 		// Background-open the top candidate so a click reuses a live
 		// session. Idle-only: yields/aborts when a user play arrives.
-		a.schedulePrewarm(offered[0].NZB, sel)
+		a.schedulePrewarm(offered[0].NZB, sel, offered[0].Title)
 	}
 	streams := make([]map[string]any, 0, len(offered))
 	for i, h := range offered {
@@ -1416,7 +1432,7 @@ func (a *App) handleFindStreams(w http.ResponseWriter, r *http.Request, streamTy
 		streams = append(streams, map[string]any{
 			"name":  name,
 			"title": fmt.Sprintf("%s\n%.2f GB  %s", h.Title, float64(h.Size)/float64(1<<30), h.Indexer),
-			"url":   fmt.Sprintf("%s/%s/play?n=%s", base, a.cfg.Key, encodePlayToken(candidates, sel)),
+			"url":   fmt.Sprintf("%s/%s/play?n=%s", base, a.cfg.Key, encodePlayToken(candidates, sel, h.Title)),
 			"behaviorHints": map[string]any{
 				"notWebReady": true,
 				"bingeGroup":  fmt.Sprintf("mystreamer-%d", res),

@@ -70,17 +70,17 @@ func TestVerdictStoreRoundTrip(t *testing.T) {
 }
 
 func TestPlayTokenSelection(t *testing.T) {
-	token := encodePlayToken([]string{"http://i.example/a.nzb", "http://i.example/b.nzb"}, playSelection{Season: 2, Episode: 5})
+	token := encodePlayToken([]string{"http://i.example/a.nzb", "http://i.example/b.nzb"}, playSelection{Season: 2, Episode: 5}, "My Movie 2024 1080p")
 	u, _ := url.Parse("http://x/play?n=" + token)
-	urls, sel := playCandidates(u)
-	if len(urls) != 2 || sel.Season != 2 || sel.Episode != 5 {
-		t.Fatalf("urls=%v sel=%+v", urls, sel)
+	urls, sel, title := playCandidates(u)
+	if len(urls) != 2 || sel.Season != 2 || sel.Episode != 5 || title != "My Movie 2024 1080p" {
+		t.Fatalf("urls=%v sel=%+v title=%q", urls, sel, title)
 	}
-	// Legacy TS token without selection still decodes.
-	legacy := encodePlayToken([]string{"http://i.example/a.nzb"}, playSelection{})
+	// Legacy token without selection/title still decodes.
+	legacy := encodePlayToken([]string{"http://i.example/a.nzb"}, playSelection{}, "")
 	u2, _ := url.Parse("http://x/play?n=" + legacy)
-	urls2, sel2 := playCandidates(u2)
-	if len(urls2) != 1 || sel2.Season != 0 {
-		t.Fatalf("legacy urls=%v sel=%+v", urls2, sel2)
+	urls2, sel2, title2 := playCandidates(u2)
+	if len(urls2) != 1 || sel2.Season != 0 || title2 != "" {
+		t.Fatalf("legacy urls=%v sel=%+v title=%q", urls2, sel2, title2)
 	}
 }

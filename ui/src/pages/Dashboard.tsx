@@ -407,7 +407,7 @@ export default function Dashboard({
           </Box>
           <Divider sx={{ my: 1 }} />
           <Typography variant="caption" color="text.secondary" sx={{ display: 'block', fontVariantNumeric: 'tabular-nums' }} noWrap>
-            v{version.app} · Node {version.node} · {version.platform}/{version.arch} · pid {system.process.pid}
+            v{version.app} · Runtime {version.node} · {version.platform}/{version.arch} · pid {system.process.pid}
           </Typography>
         </CardContent>
       </Card>
