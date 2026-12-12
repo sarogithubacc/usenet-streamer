@@ -1,11 +1,15 @@
 package shell
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -82,5 +86,73 @@ func TestPlayTokenSelection(t *testing.T) {
 	urls2, sel2, title2 := playCandidates(u2)
 	if len(urls2) != 1 || sel2.Season != 0 || title2 != "" {
 		t.Fatalf("legacy urls=%v sel=%+v title=%q", urls2, sel2, title2)
+	}
+}
+
+// A server that cuts the connection after answering the first STAT: the
+// precheck must retire that socket (EOF on the next read), redial, and
+// still answer the rest of the sample instead of burning it on the dead
+// connection.
+func TestStatSampleRedialsAfterEOF(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var conns atomic.Int32
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			no := conns.Add(1)
+			go func(conn net.Conn, no int32) {
+				defer conn.Close()
+				_, _ = conn.Write([]byte("200 ready\r\n"))
+				r := bufio.NewReader(conn)
+				stats := 0
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					switch {
+					case strings.HasPrefix(line, "AUTHINFO USER"):
+						_, _ = conn.Write([]byte("381 pass?\r\n"))
+					case strings.HasPrefix(line, "AUTHINFO PASS"):
+						_, _ = conn.Write([]byte("281 ok\r\n"))
+					case strings.HasPrefix(line, "STAT"):
+						stats++
+						if strings.Contains(line, "id2@test") {
+							_, _ = conn.Write([]byte("223 0 <id2@test>\r\n"))
+						} else if strings.Contains(line, "id1@test") {
+							_, _ = conn.Write([]byte("223 0 <id1@test>\r\n"))
+						} else {
+							_, _ = conn.Write([]byte("430 no such article\r\n"))
+						}
+						if no == 1 && stats == 1 {
+							return // cut the connection mid-sample
+						}
+					}
+				}
+			}(conn, no)
+		}
+	}()
+
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port := 0
+	_, _ = fmt.Sscan(portStr, &port)
+	dir := t.TempDir()
+	cfg := &Config{Key: "k", Providers: []Provider{{ID: "p1", Host: "127.0.0.1", Port: port, Username: "u", Password: "p", MaxConnections: 1}}}
+	app := NewApp(cfg, dir, filepath.Join(dir, "cache"), nil)
+	defer app.Close()
+
+	res := app.statSample(context.Background(), []string{"id1@test", "id2@test", "id3@test"})
+	if res.Present != 2 || res.Absent != 1 || res.Checked != 3 || res.Verdict != "ok" {
+		t.Fatalf("res=%+v, want present=2 absent=1 checked=3 ok", res)
+	}
+	if conns.Load() < 2 {
+		t.Fatalf("connections=%d, want >=2 (redial after EOF)", conns.Load())
 	}
 }

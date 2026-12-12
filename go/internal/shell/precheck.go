@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
+	"io"
 	"math"
 	"net"
 	"os"
@@ -281,24 +283,48 @@ func (a *App) statSample(ctx context.Context, ids []string) PrecheckResult {
 				return
 			}
 			addr := hostPort(p.Host, p.Port)
-			var client *nntp.Client
-			var err error
-			if p.TLS {
-				cfg := &tls.Config{InsecureSkipVerify: p.TLSSkipVerify != nil && *p.TLSSkipVerify} //nolint:gosec // operator-configured provider
-				client, err = nntp.DialTLS(addr, p.Username, p.Password, 10*time.Second, cfg)
-			} else {
-				client, err = nntp.Dial(addr, p.Username, p.Password, 10*time.Second)
+			dial := func() (*nntp.Client, error) {
+				if p.TLS {
+					cfg := &tls.Config{InsecureSkipVerify: p.TLSSkipVerify != nil && *p.TLSSkipVerify} //nolint:gosec // operator-configured provider
+					return nntp.DialTLS(addr, p.Username, p.Password, 10*time.Second, cfg)
+				}
+				return nntp.Dial(addr, p.Username, p.Password, 10*time.Second)
 			}
+			client, err := dial()
 			if err != nil {
 				return
 			}
-			defer client.Close()
+			defer func() {
+				if client != nil {
+					_ = client.Close()
+				}
+			}()
 			for _, id := range sampled {
 				if ctx.Err() != nil {
 					return
 				}
 				present, serr := client.Stat(id)
-				if serr != nil {
+				if serr != nil && isConnDeathErr(serr) {
+					// Retire the dead socket (EOF/reset/closed mid-loop):
+					// redial once and retry this ID on the fresh connection
+					// instead of burning the rest of the sample on it.
+					_ = client.Close()
+					nc, derr := dial()
+					if derr != nil {
+						client = nil
+						return
+					}
+					client = nc
+					present, serr = client.Stat(id)
+					if serr != nil {
+						if isConnDeathErr(serr) {
+							_ = client.Close()
+							client = nil
+							return
+						}
+						continue
+					}
+				} else if serr != nil {
 					continue
 				}
 				mu.Lock()
@@ -331,6 +357,21 @@ func (a *App) statSample(ctx context.Context, ids []string) PrecheckResult {
 
 func hostPort(host string, port int) string {
 	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+// isConnDeathErr mirrors nntppool's isConnectionDeathError: EOF, unexpected
+// EOF, closed pipe/socket, or any net.Error means the socket is gone and
+// must be retired, not reused for the next STAT.
+func isConnDeathErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne)
 }
 
 // runPrecheck fetches+parses the NZB and STATs it. Never fails the listing:
