@@ -38,6 +38,7 @@ type Session struct {
 	StartedAtMs  int64
 	Served       atomic.Int64
 	Last         atomic.Int64 // epoch ms
+	Prewarm      atomic.Bool  // opened by listing prewarm, not yet user-played
 	rateBits     atomic.Int64 // math.Float64bits(bytesPerSec), tick-updated
 }
 
@@ -621,11 +622,13 @@ func (a *App) addNZB(ctx context.Context, nzbURL string, sel playSelection, titl
 	if s, ok := a.sessions[hash]; ok {
 		prevLast := s.Last.Load()
 		s.Last.Store(time.Now().UnixMilli())
+		s.Prewarm.Store(false) // user is playing it now, not just prewarmed
 		a.mu.Unlock()
 		if time.Now().UnixMilli()-prevLast > 10_000 {
 			a.activity.RecordActivity("play", fmt.Sprintf("Stream resumed in %s · %q · %s", elapsedSec(started), s.DisplayName(), fmtSize(s.Size)))
 		}
 		a.rememberSession(s)
+		a.dropPrewarmedSessions(s.Hash)
 		return s, nil
 	}
 	if call, ok := a.inflight[hash]; ok {
@@ -647,6 +650,9 @@ func (a *App) addNZB(ctx context.Context, nzbURL string, sel playSelection, titl
 	delete(a.inflight, hash)
 	close(call.done)
 	a.mu.Unlock()
+	if sess != nil {
+		a.dropPrewarmedSessions(sess.Hash)
+	}
 	return sess, oerr
 }
 
@@ -742,6 +748,7 @@ func (a *App) openNew(ctx context.Context, nzbURL, hash string, started time.Tim
 		StartedAtMs:  now.UnixMilli(),
 	}
 	s.Last.Store(now.UnixMilli())
+	s.Prewarm.Store(!userInitiated)
 	a.mu.Lock()
 	a.sessions[hash] = s
 	a.mu.Unlock()
@@ -776,6 +783,23 @@ func (a *App) recordEngineReports(s *Session, reports []engineclient.ProviderRep
 			agg.latencyTotalMs += rep.TTFBMs
 		}
 		a.mu.Unlock()
+	}
+}
+
+// dropPrewarmedSessions closes idle prewarm-only sessions (except keepHash)
+// once the user actually plays something: they hold provider connections
+// and otherwise inflate the active-stream count.
+func (a *App) dropPrewarmedSessions(keepHash string) {
+	a.mu.Lock()
+	var stale []string
+	for h, s := range a.sessions {
+		if h != keepHash && s.Prewarm.Load() {
+			stale = append(stale, h)
+		}
+	}
+	a.mu.Unlock()
+	for _, h := range stale {
+		a.dropSession(h, false)
 	}
 }
 
@@ -1121,6 +1145,7 @@ func sessionInfo(s *Session, live bool) map[string]any {
 		"cachedLayout": s.CachedLayout,
 		"url":          "/stream/" + s.Hash + "/" + url.PathEscape(s.Filename),
 		"live":         live,
+		"prewarm":      s.Prewarm.Load(),
 	}
 }
 
@@ -1193,12 +1218,17 @@ func (a *App) handleStats(w http.ResponseWriter, r *http.Request) {
 	liveHashes := map[string]bool{}
 	sessionsOut := []map[string]any{}
 	streamsOut := []map[string]any{}
+	activeCount := 0
 	for _, s := range live {
 		liveHashes[s.Hash] = true
+		if !s.Prewarm.Load() {
+			activeCount++
+		}
 		sessionsOut = append(sessionsOut, sessionInfo(s, true))
 		streamsOut = append(streamsOut, map[string]any{
 			"id": s.Hash, "nzbHash": s.Hash, "filename": s.DisplayName(), "size": s.Size,
 			"start": s.StartedAtMs, "bytesServed": s.Served.Load(), "bytesPerSec": math.Float64frombits(uint64(s.rateBits.Load())), "openedAt": s.StartedAtMs,
+			"prewarm": s.Prewarm.Load(),
 		})
 	}
 	if a.store != nil {
@@ -1264,7 +1294,7 @@ func (a *App) handleStats(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{
 		"tiles": map[string]any{
-			"activeStreams": len(live), "currentBytesPerSec": curBPS, "peakBytesPerSec": peakBPS,
+			"activeStreams": activeCount, "currentBytesPerSec": curBPS, "peakBytesPerSec": peakBPS,
 			"articlesLastMinute": artLastMin, "errorsLastMinute": errLastMin, "bytesLastMinute": bytesLastMin,
 		},
 		"streams":   streamsOut,
